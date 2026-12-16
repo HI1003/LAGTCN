@@ -23,6 +23,32 @@ python -m unittest discover -s tests -v
 
 示例输出应为 `torch.Size([2, 5, 24])`。下文命令也从仓库根目录运行。
 
+## 从原始数据到图表
+
+将 [GEFCom2012 原始压缩包](data_preparation/GEFCom2012_2level/raw/) 放好后，运行以下命令。
+程序在新目录内处理数据、训练两种图配置、保存预测，对 H 做三种调和，计算指标并绘制有输入的图表。
+
+```bash
+python -m lagtcn.experiment --prepare --graphs H H+S+A+D --smoke --device cpu --output-dir runs/check
+```
+
+快速检查只训练一轮，每个分区最多取 8 个预测起点，输出仅用于验证流程。按下节准备好三套数据后，
+可用论文选定的图参数训练 11 种配置和 3 个随机种子，共 99 次训练。
+
+```bash
+python -m lagtcn.experiment --datasets GEFCom2012_2level GEFCom2017QualifyingMatch_3level GEFCom2017FinalMatch_4level --graphs all --seeds 42 43 44 --output-dir runs/full
+```
+
+添加 `--plan-only` 可预览设置，`--tune` 可重做验证集选参，`--resume` 可复用同一计划中完成的任务。
+各次训练分别保存权重、预测存档和指标。实验目录下还有运行清单 `runs.csv`、汇总表 `summary/`
+和图表 `report/`。[工作流与输入格式](WORKFLOW.md)列出了 6 张图和 2 张表的对应关系。
+其他 8 个模型通过本机预测存档或汇总表接入。第一条命令创建空模板，在本机填好后再运行第二条。
+
+```bash
+python -m lagtcn.report --templates --output-dir runs/templates
+python -m lagtcn.report --inputs runs/templates --output-dir runs/paper --paper
+```
+
 ## 准备数据
 
 按下表的下载说明，将原始压缩包保存到对应数据集的 `raw/` 目录。运行相应命令或

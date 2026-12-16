@@ -20,6 +20,8 @@ venv/
 Data/
 raw/
 runs/
+paper_inputs/
+paper_report/
 logs/
 checkpoints/
 *.ckpt

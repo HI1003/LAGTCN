@@ -25,6 +25,37 @@ python -m unittest discover -s tests -v
 
 The example prints `torch.Size([2, 5, 24])`. Run commands below from the checkout root.
 
+## From raw files to figures
+
+After [downloading the ZIP files](data_preparation/README.md), run this quick CPU
+check on GEFCom2012. It builds a separate dataset, fits two graph configurations,
+saves forecasts, reconciles H, scores all outputs and renders the available plots.
+
+```bash
+python -m lagtcn.experiment --prepare --graphs H H+S+A+D --smoke --device cpu --output-dir runs/check
+```
+
+The check uses one epoch and at most eight forecast origins per split. Its results
+are for testing only. For the full experiment, prepare all three datasets below,
+then run the following command. It fits 99 models with the selected graph controls.
+
+```bash
+python -m lagtcn.experiment --datasets GEFCom2012_2level GEFCom2017QualifyingMatch_3level GEFCom2017FinalMatch_4level --graphs all --seeds 42 43 44 --output-dir runs/full
+```
+
+Add `--plan-only` to inspect the settings, `--tune` to repeat validation selection,
+or `--resume` to reuse finished jobs from the same plan. Each run saves checkpoints,
+prediction archives and JSON scores. The experiment directory also contains
+`runs.csv`, `summary/` and `report/`. [The workflow guide](WORKFLOW.md) maps all
+six figures and two tables to their inputs. Eight comparison models enter via
+local forecast files or summary CSVs. Generate blank input files and render a
+complete set after filling them in.
+
+```bash
+python -m lagtcn.report --templates --output-dir runs/templates
+python -m lagtcn.report --inputs runs/templates --output-dir runs/paper --paper
+```
+
 ## Prepare the data
 
 Choose a dataset and follow its download instructions. Save the original ZIP in

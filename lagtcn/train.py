@@ -85,9 +85,14 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--validation-only", action="store_true")
+    parser.add_argument("--smoke", action="store_true",
+                        help="Use one epoch and at most eight origins per split for a pipeline check")
     parser.add_argument("--deterministic", action="store_true",
                         help="Use deterministic PyTorch algorithms or stop if unavailable")
     args = parser.parse_args(argv)
+    if args.smoke:
+        args.epochs = 1
+        args.batch_size = min(8, args.batch_size)
     spec = SETTINGS[args.dataset]
     if args.data_root is None:
         args.data_root = spec.root
@@ -324,13 +329,15 @@ def _predict(
 
 def _save_prediction_archive(path, predictions, truth, windows, data, scale, levels,
                              run_id, split, mask):
+    if mask is not None and not data.build_id:
+        raise ValueError("audited targets require a build ID")
     audit = {} if mask is None else {"observed_mask": mask, "build_id": data.build_id}
     np.savez_compressed(
         path, predictions=predictions, true_values=truth,
         target_timestamps=np.asarray(windows.target_timestamps, dtype="datetime64[s]"),
         node_names=np.asarray(data.node_names), sum_matrix=data.sum_matrix,
         seasonal_scale=scale, level_ids=levels, run_id=run_id, split=split,
-        data_version_id=data.norm_params.get("data_version_id", "unspecified"), **audit,
+        data_version_id=str(data.norm_params.get("data_version_id") or "unspecified"), **audit,
     )
 
 
@@ -347,8 +354,8 @@ def _json_dump(payload: dict, path: Path) -> None:
     )
 
 
-def main() -> None:
-    args = _parse_args()
+def main(argv: list[str] | None = None) -> Path:
+    args = _parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     if args.deterministic:
         os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
@@ -371,6 +378,14 @@ def main() -> None:
         args.num_timesteps_in,
         args.num_timesteps_out,
     )
+    if args.smoke:
+        # Preserve the original split boundaries and fit all transforms on the
+        # complete training history. Only reduce origins used by the network.
+        split_info["full_origins"] = split_info["origins"].copy()
+        for split, windows in zip(("train", "validation", "test"),
+                                  (train_data, validation_data, test_data)):
+            windows.starts = windows.starts[:8]
+            split_info["origins"][split] = len(windows)
 
     scale = seasonal_scale(data.training_target_values(original_scale=True))
     if args.adaptive_top_k is not None and args.adaptive_top_k >= data.num_nodes:
@@ -450,11 +465,12 @@ def main() -> None:
         "run_id": run_id,
         "data_root": str(args.data_root),
         "build_id": data.build_id,
-        "data_version_id": normalization.get("data_version_id", "unspecified"),
+        "data_version_id": str(normalization.get("data_version_id") or "unspecified"),
         "normalization": normalization,
         "seasonal_scale": scale.tolist(),
         "deterministic": args.deterministic,
         "validation_only": args.validation_only,
+        "smoke": args.smoke,
         "torch_version": str(torch.__version__),
         "patch_transform": "window_contrast_boost",
         "model": "LAGTCN",
@@ -545,6 +561,7 @@ def main() -> None:
         output_dir / "model_metadata.json",
     )
     logging.info("completed: %s", output_dir)
+    return output_dir
 
 
 if __name__ == "__main__":

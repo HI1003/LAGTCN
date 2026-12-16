@@ -5,7 +5,7 @@
 [English](README.md) · [数据准备](data_preparation/README.md) · [模型](lagtcn/model.py) · [调和](lagtcn/reconciliation.py)
 
 LAGTCN 在每个层级节点上使用过去 168 小时的负荷，一次预测未来 24 小时。仓库提供
-LAGTCN 的图源对照和三种调和方法。原始负荷、训练权重及论文中的其他预测模型未随仓库分发。
+LAGTCN 的图源对照和三种调和方法。
 
 ## 运行示例
 

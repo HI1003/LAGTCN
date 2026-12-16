@@ -6,8 +6,7 @@ Official implementation of **Hierarchical Electricity Load Forecasting: Multi-Gr
 
 LAGTCN forecasts hourly electricity load at every node in a hierarchy. The model uses
 the preceding 168 hours to predict the next 24. This repository covers the LAGTCN
-graph comparisons and three reconciliation methods. It does not distribute raw load
-data, trained weights or the other forecasting models in the study.
+graph comparisons and three reconciliation methods.
 
 ## Run the example
 

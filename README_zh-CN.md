@@ -1,120 +1,109 @@
 # LAGTCN
 
-本仓库是论文 **Hierarchical Electricity Load Forecasting: Multi-Graph Sources** 的公开源码。
+论文 **Hierarchical Electricity Load Forecasting: Multi-Graph Sources** 的公开实现。
 
-本仓库提供 LAGTCN 模型的实现代码，包括模型结构、数据与图构建、训练评估入口，
-以及论文使用的 BU、TD-FP、MinT-SHR 三种调和方法。
+[English](README.md) · [数据准备](data_preparation/README.md) · [模型](lagtcn/model.py) · [调和](lagtcn/reconciliation.py)
 
-## 目录结构
+LAGTCN 在每个层级节点上使用过去 168 小时的负荷，一次预测未来 24 小时。仓库提供
+LAGTCN 的图源对照和三种调和方法。原始负荷、训练权重及论文中的其他预测模型未随仓库分发。
 
-```text
-lagtcn/
-├── model.py              LAGTCN 模型结构与前向传播
-├── data.py               GEFCom 数据读取及无泄漏 80/10/10 切分
-├── graphs.py             H/HG 构建与 S/A/D 图源
-├── train.py              训练、验证、checkpoint 和测试
-├── metrics.py            预测精度与层级一致性指标
-└── reconciliation.py     BU、TD-FP、MinT-SHR
-data_preparation/          三个论文数据集的预处理 notebook
-examples/forward_pass.py  LAGTCN 前向传播示例
-```
+## 运行示例
 
-模型实现直接查看 [`lagtcn/model.py`](lagtcn/model.py)，三种调和方法集中在
-[`lagtcn/reconciliation.py`](lagtcn/reconciliation.py)。
-
-## 安装
-
-代码面向 Python 3.10 和 PyTorch 2.3。
+在仓库根目录使用 Python 3.10。CUDA 12.1 环境可把安装命令中的
+`requirements.txt` 换成 `requirements-cuda121.txt`。前向示例和测试使用合成数据。
 
 ```bash
 conda create -n lagtcn python=3.10 -y
 conda activate lagtcn
-pip install -r requirements.txt
-```
-
-CUDA 12.1 环境可改用 `requirements-cuda121.txt`。
-
-## 数据准备
-
-每个数据集应整理为：
-
-```text
-Data/<dataset>/
-├── node_values.npy
-├── normalization_params.npy
-├── sum_matrix.csv
-├── hierarchy_info.json
-├── hierarchy.csv
-├── adj_hierarchy.npy
-├── adj_HGNN.npy
-└── <带时间戳的原始 CSV>
-```
-
-支持 `GEFCom2012_2level`、`GEFCom2017QualifyingMatch_3level` 和
-`GEFCom2017FinalMatch_4level`。先运行 [`data_preparation/`](data_preparation/)
-中对应的 notebook，再生成固定 H/HG 图：
-
-```bash
-python -m lagtcn.graphs Data/<dataset>
-```
-
-原始数据不随仓库分发。
-
-## 训练
-
-训练入口的默认值就是论文协议：输入过去 168 小时、一次输出未来 24 小时、物理
-batch size 为 128。
-
-```bash
-python -m lagtcn.train \
-  --data-root Data \
-  --dataset GEFCom2012_2level \
-  --graph-mode H \
-  --num-timesteps-in 168 \
-  --num-timesteps-out 24 \
-  --batch-size 128
-```
-
-使用 S、A 或 D 时，还要分别传入验证集选定的 `--static-threshold`、
-`--adaptive-top-k` 或 `--dynamic-threshold`。训练结果写入
-`Data/<dataset>/output/` 下的时间戳目录，包括最佳 checkpoint、配置、指标、验证集
-预测和测试集 base 预测。
-
-还可以直接运行 168→24 的前向传播示例：
-
-```bash
+python -m pip install -r requirements.txt
 python -m examples.forward_pass
+python -m unittest discover -s tests -v
 ```
 
-## BU、TD-FP 与 MinT-SHR
+示例输出应为 `torch.Size([2, 5, 24])`。下文命令也从仓库根目录运行。
 
-训练结束后，将 `RUN` 指向结果目录。MinT-SHR 会用验证集预测残差估计收缩协方差，
-再作用于测试集，不会使用测试集真实值估计权重。
+## 准备数据
+
+按[原始文件格式和来源](data_preparation/README.md)准备两层的完整负荷表、三层的八个区域文件
+或四层的原始工作簿。运行所需数据集的命令即可。程序在新目录中生成求和矩阵、层级元数据、
+H 和 HG 邻接矩阵及标准化输入。各 Notebook 调用相同的处理程序。
+使用 Jupyter 时，请先[安装并注册内核](data_preparation/README.md#outputs-and-checks)。
 
 ```bash
-RUN=Data/GEFCom2012_2level/output/<run>
+python -m data_preparation.prepare --dataset GEFCom2012_2level --raw raw/Load_GEFCom2012.csv
+python -m data_preparation.prepare --dataset GEFCom2017QualifyingMatch_3level --raw raw/regions
 
-python -m lagtcn.reconciliation \
-  --method bu \
-  --base-archive "$RUN/base_predictions.npz" \
-  --sum-matrix Data/GEFCom2012_2level/sum_matrix.csv \
-  --output "$RUN/reconciled_bu.npz"
-
-python -m lagtcn.reconciliation \
-  --method td_fp \
-  --base-archive "$RUN/base_predictions.npz" \
-  --sum-matrix Data/GEFCom2012_2level/sum_matrix.csv \
-  --output "$RUN/reconciled_td_fp.npz"
-
-python -m lagtcn.reconciliation \
-  --method mint_shrink \
-  --base-archive "$RUN/base_predictions.npz" \
-  --validation-archive "$RUN/validation_predictions.npz" \
-  --sum-matrix Data/GEFCom2012_2level/sum_matrix.csv \
-  --output "$RUN/reconciled_mint_shrink.npz"
+python -m pip install openpyxl==3.1.5
+python -m data_preparation.prepare --dataset GEFCom2017FinalMatch_4level --raw raw/load.xlsx
 ```
 
-三种方法都在底层节点空间施加非负约束，再通过 `y = S b` 重建全部层级，因此输出
-按构造满足非负与层级一致性。
+[四层终赛子集](data_preparation/GEFCom2017FinalMatch_4level/README.md)
+采用因果补值，使用 `Data/versions/causal261017`。其余两个数据集使用 `Data`。
+训练程序按数据集自动选择根目录。
 
-引用信息见 [`CITATION.cff`](CITATION.cff)，代码采用 [MIT License](LICENSE)。
+## 训练与评估
+
+[数据集配置](lagtcn/settings.py)给出以下默认值。程序只启用对应图源需要的参数。
+
+| 数据集 | 隐藏宽度 | 学习率 | S 阈值 | A 邻居数 | D 阈值 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| GEFCom2012_2level | 64 | 0.0005 | 0.5 | 16 | 0.6 |
+| GEFCom2017QualifyingMatch_3level | 128 | 0.001 | 0.9 | 4 | 0.95 |
+| GEFCom2017FinalMatch_4level | 128 | 0.0005 | 0.7 | 96 | 0.5 |
+
+可用图模式为 `I`, `H`, `HG`, `S`, `A`, `D`, `H+S`, `H+A`, `H+D`, `S+A+D`, `H+S+A+D`。
+三种子比较使用 42、43、44，分别运行相应配置。
+
+```bash
+python -m lagtcn.train --dataset GEFCom2012_2level --graph-mode H --seed 42 --output-dir runs/2012-H-42
+python -m lagtcn.train --dataset GEFCom2017QualifyingMatch_3level --graph-mode H+S+A+D --seed 43
+python -m lagtcn.train --data-root Data/versions/causal261017 --dataset GEFCom2017FinalMatch_4level --graph-mode H --seed 42
+```
+
+- **输入。** 按时间先后划分 80% 训练、10% 验证、10% 测试。全部 24 个目标小时必须位于同一区间，
+  输入窗口可以包含前一区间已经观测的负荷。在训练段上对所有节点的 log(1 + 负荷) 计算全局均值和标准差。
+  分块分支对每个节点计算窗口内总体标准差。当它大于 1e-5 时，在输入上加上该窗口的标准化值。
+  整窗投影、图输入和末值残差基准仍使用原标准化序列。
+- **模型与训练。** 分块长度 24，步长 12，两个更新块，两跳传播，dropout 0.1，物理批大小 128。
+  使用 Adam 优化原始负荷尺度的 SmoothL1，最多训练 150 轮。每次更新参数前，
+  将全局梯度范数限制在 5 以内。验证损失连续 20 轮未改善时早停，
+  保留验证损失最低的模型。可通过 `--deterministic` 请求 PyTorch 使用确定性算法。
+- **图源。** I 仅有自环，H 连接父子节点，HG 再加入兄弟节点和根到叶的边。
+  S 和 D 分别对训练历史和当前输入窗口计算余弦相似度绝对值并按阈值保留边。
+  A 从可学习嵌入中选择余弦相似度为正的邻居。用种子 42 分别在单图 S、A、D 上选参，
+  最小化验证集全节点、全 24 步的 WAPE，只有完全同分时才比较 sMASE。组合图复用相应参数。
+- **另行验证。** 使用 `--validation-only`，按图模式传入 `--static-threshold`、`--adaptive-top-k`
+  或 `--dynamic-threshold`。S 和 D 的候选值为 0.5、0.6、0.7、0.8、0.9、0.95、0.99。
+  A 的候选值为 0、1、2、4、8、16、32、64、96、128 和 N−1，以总节点数 N 减 1 为上限，截断后去重。
+
+每次运行使用新目录。默认在对应数据集的 `output/` 下建立带时间戳的目录，写入 `config.json`、
+训练记录、`best_model.pt`、图源门值、`metrics.json` 和验证预测。完整运行还会保存测试集
+基础预测 `base_predictions.npz`。
+
+## 调和测试集预测
+
+以下 Bash 命令接续第一个训练示例。验证预测必须来自同一次运行，求和矩阵必须与数据集匹配。
+
+```bash
+RUN=runs/2012-H-42
+S=Data/GEFCom2012_2level/sum_matrix.csv
+python -m lagtcn.reconciliation --method bu --base-archive "$RUN/base_predictions.npz" --sum-matrix "$S" --output "$RUN/bu.npz"
+python -m lagtcn.reconciliation --method td_fp --base-archive "$RUN/base_predictions.npz" --sum-matrix "$S" --output "$RUN/td_fp.npz"
+python -m lagtcn.reconciliation --method mint_shrink --base-archive "$RUN/base_predictions.npz" --validation-archive "$RUN/validation_predictions.npz" --sum-matrix "$S" --output "$RUN/mint_shrink.npz"
+```
+
+BU 将底层负预测截为零。TD-FP 把非负总量直接按底层非负预测的占比分配给各底层节点，
+分母为零时均分。MinT-SHR 按每个预测时距单独用验证残差估计 Ledoit–Wolf 协方差，
+再求解非负最小二乘。三种方法均用 `y = S b` 重建全部层级。
+程序拒绝时间重叠的验证、测试目标。MinT-SHR 要求两份预测存档都包含本版本保存的
+数据分区标记、运行编号和求和矩阵。输出文件名必须是新的。每份 NPZ 配有同名 JSON 诊断文件，
+使用此版本生成的预测还会得到调和后的精度指标。
+
+## 查看指标
+
+[评估程序](lagtcn/metrics.py)使用原始负荷 CSV。整体 WAPE 先分别汇总所有预测起点、时距和节点的
+绝对误差与绝对观测值，再相除。`wape` 为比例，`wape_pct` 为百分数。sMASE 先用各节点训练段
+滞后 24 小时的季节朴素预测 MAE 缩放该节点的 MAE，再对节点等权平均。
+JSON 还给出分时距和分层结果，层级 0 为根节点。调和权重只用验证数据估计，测试真值用于评分。
+
+[引用信息](CITATION.cff) · [MIT 许可证](LICENSE)

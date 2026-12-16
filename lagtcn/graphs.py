@@ -12,7 +12,6 @@ import numpy as np
 import torch
 
 
-GRAPH_DESIGN_PROTOCOL_VERSION = "ae_graph_design_v5_accuracy_selected_independent_fusion"
 FINAL_GRAPH_SOURCE_POLICY = "source_specific_threshold_topk_v2"
 INFORMATIVE_GRAPH_SOURCES = ("hierarchy", "similarity", "adaptive", "dynamic")
 VALID_GRAPH_MODES = {
@@ -46,8 +45,10 @@ def normalize_graph_mode(graph_mode: str) -> str:
     if "+" not in value:
         value = aliases.get(value, value)
     else:
-        tokens = {aliases.get(token, token) for token in value.split("+") if token}
-        value = "+".join(token for token in ("H", "S", "A", "D") if token in tokens)
+        parts = [aliases.get(token, token) for token in value.split("+")]
+        if len(set(parts)) != len(parts) or not set(parts) <= {"H", "S", "A", "D"}:
+            raise ValueError(f"invalid or duplicate graph component in {graph_mode!r}")
+        value = "+".join(token for token in ("H", "S", "A", "D") if token in parts)
     if value not in VALID_GRAPH_MODES:
         raise ValueError(
             f"unsupported graph_mode={graph_mode!r}; choose from {sorted(VALID_GRAPH_MODES)}"
@@ -93,8 +94,7 @@ def build_threshold_similarity_adj(
         scores if use_weights else 1.0,
         0.0,
     ).astype(np.float32)
-    if include_self_loops:
-        np.fill_diagonal(adjacency, 1.0)
+    np.fill_diagonal(adjacency, float(include_self_loops))
     return adjacency
 
 
@@ -123,8 +123,7 @@ def build_threshold_similarity_adj_torch(
         if use_weights
         else (scores >= threshold).to(scores.dtype)
     )
-    if include_self_loops:
-        adjacency[:, diagonal, diagonal] = 1.0
+    adjacency[:, diagonal, diagonal] = float(include_self_loops)
     return adjacency.squeeze(0) if squeeze else adjacency
 
 
@@ -186,40 +185,48 @@ def compute_similarity_numpy(
 
 
 def load_hierarchy_paths(hierarchy_csv: str | Path) -> tuple[list[list[str]], list[str]]:
-    """Read root-to-leaf paths and derive level-major node order."""
-    hierarchy_csv = Path(hierarchy_csv)
-    with hierarchy_csv.open(newline="", encoding="utf-8-sig") as handle:
+    """Read one path per leaf in the same order used by preprocessing."""
+    with Path(hierarchy_csv).open(newline="", encoding="utf-8-sig") as handle:
         reader = csv.DictReader(handle)
-        if not reader.fieldnames:
-            raise ValueError(f"hierarchy file has no header: {hierarchy_csv}")
-        levels = [name for name in reader.fieldnames if str(name).strip()]
-        paths = []
-        for row in reader:
-            path = [str(row.get(level, "")).strip() for level in levels]
-            if not any(path):
-                continue
-            if not all(path):
-                raise ValueError(f"incomplete hierarchy path: {row}")
-            clean_path = []
-            for node in path:
-                if not clean_path or clean_path[-1] != node:
-                    clean_path.append(node)
-            if clean_path not in paths:
-                paths.append(clean_path)
-    if not paths:
-        raise ValueError(f"hierarchy file has no paths: {hierarchy_csv}")
-
-    maximum_depth = max(len(path) for path in paths)
-    level_nodes: list[list[str]] = [[] for _ in range(maximum_depth)]
-    for path in paths:
-        for level, node in enumerate(path):
-            canonical_level = maximum_depth - 1 if level == len(path) - 1 else level
-            if node not in level_nodes[canonical_level]:
-                level_nodes[canonical_level].append(node)
-    node_order = [node for nodes in level_nodes for node in nodes]
-    if len(node_order) != len(set(node_order)):
-        raise ValueError("a node occurs at more than one hierarchy level")
+        keys = reader.fieldnames
+        if keys not in (["Top", "Bottom"], ["Top", "Middle", "Bottom"],
+                        ["Top", "Middle1", "Middle2", "Bottom"]):
+            raise ValueError(f"unexpected hierarchy columns: {keys}")
+        rows = list(reader)
+    if not rows:
+        raise ValueError("empty hierarchy")
+    if "Middle" in keys and all(not (r["Middle"] or "").strip() for r in rows):
+        keys = ["Top", "Bottom"]
+    paths = []
+    parents = {}
+    leaves = set()
+    for row in rows:
+        path = [(row[k] or "").strip() for k in keys]
+        if not all(path) or None in row:
+            raise ValueError(f"incomplete hierarchy path: {row}")
+        if "Middle" in keys and not path[1].endswith("_mid"):
+            path[1] += "_mid"
+        if path[-1] in leaves:
+            raise ValueError(f"duplicate bottom node: {path[-1]}")
+        leaves.add(path[-1])
+        for parent, child in zip(path, path[1:]):
+            if parents.setdefault(child, parent) != parent:
+                raise ValueError(f"inconsistent parents for {child}")
+        paths.append(path)
+    levels = hierarchy_levels(paths)
+    node_order = [node for nodes in levels for node in nodes]
+    if len(levels[0]) != 1 or len(node_order) != len(set(node_order)):
+        raise ValueError("expected a single root and distinct nodes across levels")
     return paths, node_order
+
+
+def hierarchy_levels(paths: list[list[str]]) -> list[list[str]]:
+    return [list(dict.fromkeys(nodes)) for nodes in zip(*paths)]
+
+
+def summing_matrix(paths: list[list[str]], node_order: list[str]) -> np.ndarray:
+    """Columns are leaves, ordered by the rows of hierarchy.csv."""
+    return np.array([[int(node in path) for path in paths] for node in node_order])
 
 
 def build_structural_adjacencies(
@@ -256,37 +263,30 @@ def build_structural_adjacencies(
     return hierarchy, enhanced
 
 
-def write_structural_graphs(dataset_dir: str | Path) -> tuple[Path, Path]:
-    """Validate hierarchy metadata and save ``adj_hierarchy.npy``/``adj_HGNN.npy``."""
-    dataset_dir = Path(dataset_dir)
+def checked_hierarchy(dataset_dir: Path):
+    """Check the level IDs and matrix against the original mapping before use."""
     paths, node_order = load_hierarchy_paths(dataset_dir / "hierarchy.csv")
     metadata = json.loads(
         (dataset_dir / "hierarchy_info.json").read_text(encoding="utf-8")
     )
     declared_order = [str(value) for value in metadata.get("node_order", [])]
-    if declared_order and len(declared_order) != len(node_order):
-        raise ValueError("hierarchy.csv and hierarchy_info.json disagree on node count")
-    sum_matrix = np.genfromtxt(dataset_dir / "sum_matrix.csv", delimiter=",")
-    if sum_matrix.ndim == 2:
-        sum_matrix = sum_matrix[:, ~np.all(np.isnan(sum_matrix), axis=0)]
-    if sum_matrix.shape[0] != len(node_order) or not np.isfinite(sum_matrix).all():
-        raise ValueError("sum_matrix.csv is incompatible with hierarchy.csv")
-    bottom_count = sum_matrix.shape[1]
-    if not np.array_equal(
-        sum_matrix[-bottom_count:], np.eye(bottom_count, dtype=sum_matrix.dtype)
-    ):
-        raise ValueError("sum_matrix bottom block must be an identity matrix")
+    if declared_order != node_order:
+        raise ValueError("node names/order disagree between hierarchy.csv and hierarchy_info.json")
+    positions = {node: i for i, node in enumerate(node_order)}
+    expected = [[positions[node] for node in level] for level in hierarchy_levels(paths)[1:-1]]
+    if metadata.get("middle_levels") != expected:
+        raise ValueError("middle_levels disagree with hierarchy.csv")
+    matrix = np.loadtxt(dataset_dir / "sum_matrix.csv", delimiter=",", ndmin=2)
+    if not np.array_equal(matrix, summing_matrix(paths, node_order)):
+        raise ValueError("sum_matrix.csv does not match the ordered hierarchy")
 
-    node_index = {node: index for index, node in enumerate(node_order)}
-    supports = [set(np.flatnonzero(np.abs(row) > 1e-8)) for row in sum_matrix]
-    for path in paths:
-        for parent, child in zip(path[:-1], path[1:]):
-            if not supports[node_index[child]].issubset(supports[node_index[parent]]):
-                raise ValueError(
-                    f"hierarchy edge {parent!r}--{child!r} contradicts sum_matrix.csv"
-                )
+    return metadata, matrix, build_structural_adjacencies(paths, node_order)
 
-    hierarchy, enhanced = build_structural_adjacencies(paths, node_order)
+
+def write_structural_graphs(dataset_dir: str | Path) -> tuple[Path, Path]:
+    """Validate hierarchy metadata and save both adjacency matrices."""
+    dataset_dir = Path(dataset_dir)
+    _, _, (hierarchy, enhanced) = checked_hierarchy(dataset_dir)
     hierarchy_path = dataset_dir / "adj_hierarchy.npy"
     enhanced_path = dataset_dir / "adj_HGNN.npy"
     np.save(hierarchy_path, hierarchy)

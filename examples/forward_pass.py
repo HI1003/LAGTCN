@@ -32,6 +32,7 @@ model.set_static_graph_sources(hierarchy_adj=hierarchy_adjacency)
 model.set_hierarchy_metadata(sum_matrix, middle_levels=[], bottom_start_idx=1)
 
 features = torch.randn(2, node_count, 1, 168)
+model.eval()
 with torch.no_grad():
     prediction = model(features)
 

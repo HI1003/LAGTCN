@@ -377,7 +377,7 @@ class LAGTCN(_ForecastTransformBase):
     Output shape: ``[batch, nodes, forecast_steps]`` in original load units.
     """
 
-    architecture_version = "lagtcn_decoder_modes_hanchor_v3"
+    architecture_version = "lagtcn_window_contrast_v1"
 
     def __init__(
         self,
@@ -389,8 +389,8 @@ class LAGTCN(_ForecastTransformBase):
         global_min: float,
         global_max: float,
         num_timesteps_in: int,
-        patch_len: int = 8,
-        patch_stride: int = 4,
+        patch_len: int = 24,
+        patch_stride: int = 12,
         dropout: float = 0.1,
         hop_order: int = 2,
         use_level_awareness: bool = True,
@@ -505,9 +505,16 @@ class LAGTCN(_ForecastTransformBase):
         _require_finite(tensor, f"{name} adjacency")
         return tensor
 
+    @staticmethod
+    def _patch_input(series: torch.Tensor) -> torch.Tensor:
+        """Add within-window contrast only on the patch branch."""
+        scale = series.std(dim=-1, keepdim=True, unbiased=False)
+        contrast = (series - series.mean(dim=-1, keepdim=True)) / scale.clamp_min(1e-5)
+        return series + torch.where(scale > 1e-5, contrast, torch.zeros_like(contrast))
+
     def _patch_tokens(self, target_series: torch.Tensor) -> torch.Tensor:
         batch_size, node_count, _ = target_series.shape
-        patches = target_series.unfold(-1, self.patch_len, self.patch_stride)
+        patches = self._patch_input(target_series).unfold(-1, self.patch_len, self.patch_stride)
         patch_count = patches.shape[2]
         tokens = self.patch_proj(
             patches.reshape(batch_size * node_count, patch_count, self.patch_len)

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import numpy as np
@@ -10,12 +9,10 @@ import pandas as pd
 import torch
 from torch.utils.data import Dataset
 
+from .graphs import checked_hierarchy
+from .settings import FINAL, SETTINGS
 
-RAW_CSV_BY_DATASET = {
-    "GEFCom2012_2level": "Load_GEFCom2012_hourly.csv",
-    "GEFCom2017QualifyingMatch_3level": "GEFCom2017QualifyingMatchDemand.csv",
-    "GEFCom2017FinalMatch_4level": "load_final_filled.csv",
-}
+RAW_CSV_BY_DATASET = {name: spec.csv_name for name, spec in SETTINGS.items()}
 TARGET_TIMESTAMP_SPLIT_VERSION = "target_timestamp_80_10_10_v1"
 
 
@@ -64,7 +61,7 @@ class HierarchicalLoadDataset:
     """Load one preprocessed GEFCom hierarchy.
 
     Required files are ``node_values.npy``, ``normalization_params.npy``,
-    ``sum_matrix.csv``, ``hierarchy_info.json``, the selected adjacency file,
+    ``hierarchy.csv``, ``sum_matrix.csv``, ``hierarchy_info.json``, an adjacency file,
     and the dataset's timestamped CSV.
     """
 
@@ -95,33 +92,17 @@ class HierarchicalLoadDataset:
         if not np.isfinite(self.adjacency).all() or np.any(self.adjacency < 0):
             raise ValueError("adjacency must be finite and nonnegative")
 
-        self.sum_matrix = (
-            pd.read_csv(self.dataset_dir / "sum_matrix.csv", header=None)
-            .dropna(axis=1, how="all")
-            .to_numpy(dtype=np.float32)
-        )
-        if self.sum_matrix.ndim != 2 or self.sum_matrix.shape[0] != self.num_nodes:
-            raise ValueError("sum_matrix row count does not match node count")
-        if not np.isfinite(self.sum_matrix).all() or np.any(self.sum_matrix < 0):
-            raise ValueError("sum_matrix must be finite and nonnegative")
-        self.num_bottom_nodes = int(self.sum_matrix.shape[1])
+        self.hierarchy_info, matrix, graphs = checked_hierarchy(self.dataset_dir)
+        self.node_names = [str(node) for node in self.hierarchy_info["node_order"]]
+        if len(self.node_names) != self.num_nodes:
+            raise ValueError("node count differs from the hierarchy")
+        self.middle_levels = self.hierarchy_info["middle_levels"]
+        self.sum_matrix = matrix.astype(np.float32)
+        self.num_bottom_nodes = self.sum_matrix.shape[1]
         self.bottom_start_idx = self.num_nodes - self.num_bottom_nodes
-        bottom_block = self.sum_matrix[self.bottom_start_idx :]
-        if not np.allclose(
-            bottom_block,
-            np.eye(self.num_bottom_nodes, dtype=np.float32),
-            rtol=0,
-            atol=1e-7,
-        ):
-            raise ValueError("the bottom block of sum_matrix must be an identity matrix")
-
-        hierarchy_path = self.dataset_dir / "hierarchy_info.json"
-        self.hierarchy_info = (
-            json.loads(hierarchy_path.read_text(encoding="utf-8"))
-            if hierarchy_path.exists()
-            else {}
-        )
-        self.middle_levels = self.hierarchy_info.get("middle_levels")
+        expected = {"adj_hierarchy.npy": graphs[0], "adj_HGNN.npy": graphs[1]}
+        if adjacency_file in expected and not np.array_equal(self.adjacency, expected[adjacency_file]):
+            raise ValueError(f"{adjacency_file} disagrees with hierarchy.csv")
 
         params = np.load(
             self.dataset_dir / "normalization_params.npy", allow_pickle=True
@@ -140,7 +121,7 @@ class HierarchicalLoadDataset:
         frame = pd.read_csv(self.dataset_dir / csv_name)
         if len(frame) != self.time_length:
             raise ValueError("timestamp CSV length does not match node_values.npy")
-        self.time_index = pd.to_datetime(frame.iloc[:, 0])
+        self.time_index = pd.DatetimeIndex(pd.to_datetime(frame.iloc[:, 0]))
         if (
             self.time_index.hasnans
             or not self.time_index.is_unique
@@ -148,13 +129,29 @@ class HierarchicalLoadDataset:
         ):
             raise ValueError("timestamps must be finite, unique, and increasing")
 
-        declared_order = self.hierarchy_info.get("node_order")
-        if declared_order is not None:
-            self.node_names = [str(name) for name in declared_order]
-        else:
-            self.node_names = [str(name) for name in frame.columns[1 : self.num_nodes + 1]]
-        if len(self.node_names) != self.num_nodes or len(set(self.node_names)) != self.num_nodes:
-            raise ValueError("node order must contain one unique name per node")
+        if not (self.time_index[1:] - self.time_index[:-1] == pd.Timedelta(hours=1)).all():
+            raise ValueError("time grid must be consecutive hourly timestamps")
+        if dataset_name == FINAL and params.get("data_version_id") != SETTINGS[FINAL].version:
+            raise ValueError("rebuild the final-match data with the causal261017 preparation script")
+        self.raw_csv_file = csv_name
+        if list(frame.columns[1:]) != self.node_names:
+            raise ValueError("timestamp CSV node order differs from the hierarchy")
+        self.raw_values = frame.iloc[:, 1:].to_numpy(dtype=np.float64)
+        if not np.isfinite(self.raw_values).all() or (self.raw_values < 0).any():
+            raise ValueError("expected finite nonnegative raw loads")
+        reconstructed = self.raw_values[:, self.bottom_start_idx:] @ self.sum_matrix.T
+        if not np.allclose(self.raw_values, reconstructed, rtol=1e-8, atol=1e-6):
+            raise ValueError("raw observations disagree with sum_matrix")
+        if not np.allclose(self.to_original_scale(self.values[:, :, 0].astype(np.float64)),
+                           self.raw_values, rtol=1e-5, atol=1e-5):
+            raise ValueError("normalized inputs disagree with raw observations")
+
+    def original_targets(self, windows: WindowDataset) -> np.ndarray:
+        """Select unrounded observations for scoring in [origin, node, lead] order."""
+        series = np.lib.stride_tricks.sliding_window_view(
+            self.raw_values, windows.output_length, axis=0
+        )
+        return series[np.asarray(windows.starts) + windows.input_length]
 
     def _configure_normalization(self, params: dict) -> None:
         method = params.get("norm_method") or params.get("method")
@@ -209,7 +206,7 @@ class HierarchicalLoadDataset:
 
     def training_target_values(self, *, original_scale: bool = False) -> np.ndarray:
         values = self.values[: self.training_end, :, 0]
-        return self.to_original_scale(values) if original_scale else values
+        return self.raw_values[:self.training_end] if original_scale else values
 
     def make_splits(
         self,

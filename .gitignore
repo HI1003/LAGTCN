@@ -18,9 +18,10 @@ venv/
 
 # Runtime datasets and generated artifacts
 Data/
+raw/
+runs/
 logs/
 checkpoints/
-results/raw_manifests/
 *.ckpt
 *.pt
 *.pth
@@ -32,6 +33,11 @@ results/raw_manifests/
 # Keep preprocessing notebooks even though generated arrays are ignored.
 !data_preparation/**/
 !data_preparation/**/*.ipynb
+
+build/
+dist/
+*.egg-info/
+.ipynb_checkpoints/
 
 # OS
 .DS_Store

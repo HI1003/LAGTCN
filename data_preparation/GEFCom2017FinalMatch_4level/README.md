@@ -1,14 +1,34 @@
 # GEFCom2017 final-match subset
 
-The paper uses the `causal261017` version of a subset of the final-match load workbook. [`hierarchy.csv`](hierarchy.csv) lists the exact 141 retained meters, their 14 groups, two control areas and the system total. The system total is the sum of the retained meters. The mapping order defines the rows and bottom-level columns of the summing matrix.
+The study uses the `causal261017` version. [The mapping](hierarchy.csv) specifies
+141 retained meters, 14 groups, two control areas and the system total. The total
+covers the retained meters. Row order determines the bottom columns of the summing
+matrix.
 
-1. Obtain the original final-match `load.xlsx` from the [competition organizers' release page](https://blog.drhongtao.com/2019/04/gefcom2017-hierarchical-probabilistic-load-forecasting.html).
-2. From the repository root, run the commands below. The builder writes the timestamped load CSV, hierarchy metadata, summing matrix and normalized training inputs. It requires NumPy, pandas and openpyxl.
+Download the original final-match `load.xlsx` from the
+[organizers' release page](https://blog.drhongtao.com/2019/04/gefcom2017-hierarchical-probabilistic-load-forecasting.html).
+Put it in `raw/` and run these commands from the repository root after installing the
+[core requirements](../../README.md).
 
 ```bash
-python -m pip install openpyxl
-python data_preparation/GEFCom2017FinalMatch_4level/prepare_causal261017.py /path/to/load.xlsx
-python -m lagtcn.graphs Data/versions/causal261017/GEFCom2017FinalMatch_4level
+python -m pip install openpyxl==3.1.5
+python -m data_preparation.prepare --dataset GEFCom2017FinalMatch_4level --raw raw/load.xlsx
+python -m lagtcn.train --dataset GEFCom2017FinalMatch_4level --data-root Data/versions/causal261017 --graph-mode H --seed 42
 ```
 
-The builder reads `meter_id`, `date` and `h1`–`h24` (`h1` is 00:00) and uses the hourly grid from January 2005 through December 2011. There are 61,344 timestamps and 158 nodes. It fills seven missing hours for the retained meters (987 cells) using the mean of earlier observed readings at the same calendar month, day and hour. If those readings are unavailable, it tries the observed value at lag 168 hours, then lag 24 hours. It then aggregates the repaired bottom-level series using the mapping. The test targets are observed. The input transform is `log1p` followed by global z-score normalization fitted on the first 80% of timestamps.
+The CLI, the notebook and the original `prepare_causal261017.py` entry point all call
+the same builder. Use one of them. A second build needs a fresh output directory.
+The default is `Data/versions/causal261017/GEFCom2017FinalMatch_4level`.
+Both H and HG are generated during preparation.
+
+The first sheet must contain `meter_id`, `date` and `h1` through `h24` (h1 is 00:00).
+The builder uses a naive hourly grid from January 2005 through December 2011, with
+61,344 timestamps and 158 nodes. Seven hours are missing across the retained meters
+(987 cells). The fill uses the mean of earlier observations for the same calendar
+month, day and hour. If none are available it tries the observed value 168 hours earlier,
+then 24 hours earlier. All donors precede their targets by at least 24 hours. The
+test period must be fully observed.
+
+The builder aggregates the repaired bottom series before applying log(1 + load)
+and standardizing with the global mean and standard deviation of the first 80% of hours.
+The resulting `load_final_filled.csv` is an output. No second normalization step is needed.

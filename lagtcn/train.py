@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import os
+import uuid
 import json
 import logging
 import random
@@ -23,24 +25,27 @@ from .graphs import (
     graph_sources,
     normalize_graph_mode,
 )
-from .metrics import coherence_metrics, forecast_metrics
+from .metrics import score_forecast, seasonal_scale
+from .settings import SETTINGS
 from .model import LAGTCN
 
+MAX_GRAD_NORM = 5.0
 
-def _parse_args() -> argparse.Namespace:
+
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Train the LAGTCN model")
-    parser.add_argument("--data-root", type=Path, default=Path("Data"))
-    parser.add_argument("--dataset", default="GEFCom2012_2level")
+    parser.add_argument("--data-root", type=Path, help="Parent of the dataset directory")
+    parser.add_argument("--dataset", choices=SETTINGS, default="GEFCom2012_2level")
     parser.add_argument("--value-file", default="node_values.npy")
     parser.add_argument("--raw-csv-file", default=None)
     parser.add_argument("--output-dir", type=Path, default=None)
 
     parser.add_argument("--num-timesteps-in", type=int, default=168)
     parser.add_argument("--num-timesteps-out", type=int, default=24)
-    parser.add_argument("--hidden-dim", type=int, default=128)
+    parser.add_argument("--hidden-dim", type=int)
     parser.add_argument("--num-layers", type=int, default=2)
-    parser.add_argument("--patch-len", type=int, default=8)
-    parser.add_argument("--patch-stride", type=int, default=4)
+    parser.add_argument("--patch-len", type=int, default=24)
+    parser.add_argument("--patch-stride", type=int, default=12)
     parser.add_argument("--hop-order", type=int, default=2)
     parser.add_argument("--dropout", type=float, default=0.1)
 
@@ -60,7 +65,8 @@ def _parse_args() -> argparse.Namespace:
         choices=("unit", "fixed", "learnable"),
         default="unit",
     )
-    parser.add_argument("--residual-scale-init", type=float, default=1.0)
+    parser.add_argument("--residual-scale-init", type=float,
+                        help="Defaults to 0.5 for learnable scaling and 1 for fixed or unit")
     parser.add_argument("--seasonal-lag", type=int, default=24)
     parser.add_argument("--no-level-awareness", action="store_true")
     parser.add_argument("--no-coevolution", action="store_true")
@@ -70,17 +76,49 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--gradient-accumulation-steps", type=int, default=1)
     parser.add_argument("--epochs", type=int, default=150)
     parser.add_argument("--patience", type=int, default=20)
-    parser.add_argument("--learning-rate", type=float, default=1e-3)
+    parser.add_argument("--learning-rate", type=float)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--validation-only", action="store_true")
-    args = parser.parse_args()
+    parser.add_argument("--deterministic", action="store_true",
+                        help="Use deterministic PyTorch algorithms or stop if unavailable")
+    args = parser.parse_args(argv)
+    spec = SETTINGS[args.dataset]
+    if args.data_root is None:
+        args.data_root = spec.root
+    if args.hidden_dim is None:
+        args.hidden_dim = spec.hidden_dim
+    if args.learning_rate is None:
+        args.learning_rate = spec.learning_rate
+    try:
+        args.graph_mode = normalize_graph_mode(args.graph_mode)
+    except ValueError as exc:
+        parser.error(str(exc))
+    sources = graph_sources(args.graph_mode)
+    for source, field in (("similarity", "static_threshold"), ("adaptive", "adaptive_top_k"),
+                          ("dynamic", "dynamic_threshold")):
+        if source in sources:
+            if getattr(args, field) is None:
+                setattr(args, field, getattr(spec, field))
+        elif getattr(args, field) is not None:
+            parser.error(f"--{field.replace('_', '-')} does not apply to {args.graph_mode}")
+    if args.residual_scale_init is None:
+        args.residual_scale_init = 0.5 if args.residual_scale_mode == "learnable" else 1.0
+    if args.residual_scale_mode == "unit" and args.residual_scale_init != 1.0:
+        parser.error("unit scaling requires --residual-scale-init 1")
+    if not np.isfinite(args.learning_rate) or args.learning_rate <= 0:
+        parser.error("--learning-rate must be finite and positive")
+    if args.hidden_dim < 64 or args.patch_len > args.num_timesteps_in:
+        parser.error("hidden width must be >=64 and patch length cannot exceed input length")
 
     for name in (
         "num_timesteps_in",
         "num_timesteps_out",
         "hidden_dim",
         "num_layers",
+        "patch_len",
+        "patch_stride",
+        "hop_order",
         "batch_size",
         "gradient_accumulation_steps",
         "epochs",
@@ -185,17 +223,21 @@ def _train(
         running_loss = 0.0
         sample_count = 0
         for batch_index, (features, targets) in enumerate(train_loader, start=1):
+            # Weight by samples, including the last partial batch/accumulation group.
+            if (batch_index - 1) % args.gradient_accumulation_steps == 0:
+                group_size = min(args.batch_size * args.gradient_accumulation_steps,
+                                 len(train_dataset) - sample_count)
             features = features.to(device=device, dtype=torch.float32)
             targets = targets.to(device=device, dtype=torch.float32)
             predictions = model(features)
             targets_original = model.transform_target(targets)
             loss = criterion(predictions, targets_original)
-            (loss / args.gradient_accumulation_steps).backward()
+            (loss * (features.shape[0] / group_size)).backward()
             if (
                 batch_index % args.gradient_accumulation_steps == 0
                 or batch_index == len(train_loader)
             ):
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=MAX_GRAD_NORM)
                 optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
             running_loss += float(loss.item()) * features.shape[0]
@@ -219,6 +261,8 @@ def _train(
             validation_loss,
         )
 
+        if not np.isfinite([validation_loss, train_loss]).all():
+            raise FloatingPointError("non-finite training or validation loss")
         if validation_loss < best_validation:
             best_validation = validation_loss
             stale_epochs = 0
@@ -253,32 +297,23 @@ def _predict(
     dataset: WindowDataset,
     batch_size: int,
     device: torch.device,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> np.ndarray:
     model.eval()
     predictions = []
-    true_values = []
     with torch.no_grad():
-        for features, targets in _make_loader(dataset, batch_size, shuffle=False):
-            features = features.to(device=device, dtype=torch.float32)
-            targets = targets.to(device=device, dtype=torch.float32)
-            predictions.append(model(features).cpu().numpy())
-            true_values.append(model.transform_target(targets).cpu().numpy())
-    return np.concatenate(predictions), np.concatenate(true_values)
+        for features, _ in _make_loader(dataset, batch_size, shuffle=False):
+            predictions.append(model(features.to(device=device, dtype=torch.float32)).cpu().numpy())
+    return np.concatenate(predictions)
 
 
-def _save_prediction_archive(
-    path: Path,
-    predictions: np.ndarray,
-    true_values: np.ndarray,
-    dataset: WindowDataset,
-    node_names: list[str],
-) -> None:
+def _save_prediction_archive(path, predictions, truth, windows, data, scale, levels,
+                             run_id, split):
     np.savez_compressed(
-        path,
-        predictions=predictions.astype(np.float32),
-        true_values=true_values.astype(np.float32),
-        target_timestamps=np.asarray(dataset.target_timestamps),
-        node_names=np.asarray(node_names),
+        path, predictions=predictions, true_values=truth,
+        target_timestamps=np.asarray(windows.target_timestamps, dtype="datetime64[s]"),
+        node_names=np.asarray(data.node_names), sum_matrix=data.sum_matrix,
+        seasonal_scale=scale, level_ids=levels, run_id=run_id, split=split,
+        data_version_id=data.norm_params.get("data_version_id", "unspecified"),
     )
 
 
@@ -292,6 +327,10 @@ def _json_dump(payload: dict, path: Path) -> None:
 def main() -> None:
     args = _parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    if args.deterministic:
+        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+        torch.backends.cudnn.benchmark = False
+        torch.use_deterministic_algorithms(True)
     _set_seed(args.seed)
     device = _resolve_device(args.device)
     graph_mode, active_sources = _validate_graph_args(args)
@@ -309,6 +348,9 @@ def main() -> None:
         args.num_timesteps_out,
     )
 
+    scale = seasonal_scale(data.training_target_values(original_scale=True))
+    if args.adaptive_top_k is not None and args.adaptive_top_k >= data.num_nodes:
+        raise ValueError("adaptive_top_k must be smaller than the node count")
     hierarchy_adjacency = data.adjacency
     similarity_adjacency = None
     if "similarity" in active_sources:
@@ -369,12 +411,23 @@ def main() -> None:
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     output_dir = args.output_dir or dataset_dir / "output" / f"lagtcn_{graph_mode}_{timestamp}"
     output_dir.mkdir(parents=True, exist_ok=False)
+    run_id = uuid.uuid4().hex
+    levels = model.hier_level_ids.detach().cpu().numpy()
     config = {
+        "run_id": run_id,
+        "data_root": str(args.data_root),
+        "data_version_id": data.norm_params.get("data_version_id", "unspecified"),
+        "normalization": data.norm_params,
+        "seasonal_scale": scale.tolist(),
+        "deterministic": args.deterministic,
+        "validation_only": args.validation_only,
+        "torch_version": str(torch.__version__),
+        "patch_transform": "window_contrast_boost",
         "model": "LAGTCN",
         "architecture_version": model.architecture_version,
         "dataset": args.dataset,
         "value_file": args.value_file,
-        "raw_csv_file": args.raw_csv_file,
+        "raw_csv_file": data.raw_csv_file,
         "input_length": args.num_timesteps_in,
         "output_length": args.num_timesteps_out,
         "hidden_dim": args.hidden_dim,
@@ -399,6 +452,7 @@ def main() -> None:
         "learn_source_fusion": not args.uniform_source_fusion,
         "batch_size": args.batch_size,
         "gradient_accumulation_steps": args.gradient_accumulation_steps,
+        "max_grad_norm": MAX_GRAD_NORM,
         "effective_batch_size": args.batch_size * args.gradient_accumulation_steps,
         "epochs": args.epochs,
         "patience": args.patience,
@@ -421,38 +475,17 @@ def main() -> None:
     )
     _json_dump(training, output_dir / "training.json")
 
-    validation_predictions, validation_true = _predict(
-        model, validation_data, args.batch_size, device
-    )
-    _save_prediction_archive(
-        output_dir / "validation_predictions.npz",
-        validation_predictions,
-        validation_true,
-        validation_data,
-        data.node_names,
-    )
-    metrics = {
-        "validation": {
-            **forecast_metrics(validation_true, validation_predictions),
-            **coherence_metrics(
-                validation_predictions, data.sum_matrix, data.bottom_start_idx
-            ),
-        }
-    }
-
+    metrics = {}
+    splits = [("validation", validation_data, "validation_predictions.npz")]
     if not args.validation_only:
-        test_predictions, test_true = _predict(model, test_data, args.batch_size, device)
-        _save_prediction_archive(
-            output_dir / "base_predictions.npz",
-            test_predictions,
-            test_true,
-            test_data,
-            data.node_names,
-        )
-        metrics["test"] = {
-            **forecast_metrics(test_true, test_predictions),
-            **coherence_metrics(test_predictions, data.sum_matrix, data.bottom_start_idx),
-        }
+        splits.append(("test", test_data, "base_predictions.npz"))
+    for split, windows, filename in splits:
+        predictions = _predict(model, windows, args.batch_size, device)
+        truth = data.original_targets(windows)
+        metrics[split] = score_forecast(truth, predictions, data.sum_matrix, scale, levels)
+        _save_prediction_archive(output_dir / filename, predictions, truth, windows,
+                                 data, scale, levels, run_id, split)
+        del predictions, truth
     _json_dump(metrics, output_dir / "metrics.json")
     _json_dump(
         {"graph_source_gates": model.get_graph_source_gates()},

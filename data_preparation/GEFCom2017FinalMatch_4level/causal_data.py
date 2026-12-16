@@ -3,7 +3,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-VERSION = 'ae_causal_calendar_lag168_24_v1'
+VERSION = 'causal_calendar_lag168_24_v1'
 
 
 def causal_fill(raw: pd.DataFrame):
@@ -50,21 +50,3 @@ def causal_fill(raw: pd.DataFrame):
     if not np.isfinite(repaired).all():
         raise AssertionError('Repair is incomplete.')
     return pd.DataFrame(repaired, index=raw.index, columns=raw.columns), observed, lineage
-
-
-def normalize_train_only(all_node_values):
-    values = np.asarray(all_node_values, dtype=np.float64)
-    if values.ndim != 2 or not np.isfinite(values).all() or (values < 0).any():
-        raise ValueError('Expected finite nonnegative [time,node] values.')
-    end = int(len(values)*.8)
-    if end <= 24:
-        raise ValueError('Need more than 24 training time steps.')
-    logged = np.log1p(values)
-    mean, std = float(logged[:end].mean()), float(logged[:end].std())
-    if not np.isfinite(std) or std <= 0:
-        raise ValueError('Degenerate training normalization.')
-    params = dict(use_log=True, log_offset=1., data_space='log', norm_method='zscore',
-                  method='zscore', mean=mean, std=std, train_ratio=.8, train_T=end,
-                  total_T=len(values), data_protocol_version=VERSION,
-                  normalization_selection='fixed_log_zscore_not_retuned')
-    return ((logged-mean)/std).astype(np.float32)[...,None], params

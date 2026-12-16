@@ -1,83 +1,68 @@
-"""Rebuild the GEFCom2017 final-match subset from the organizers' load.xlsx."""
+"""Read and repair the final-match subset. The CLI uses the shared preparation pipeline."""
+from __future__ import annotations
+
 import argparse
-import json
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-from causal_data import causal_fill, normalize_train_only
+if __package__:
+    from .causal_data import causal_fill
+else:
+    from causal_data import causal_fill
 
-HERE = Path(__file__).resolve().parent
-DATASET = "GEFCom2017FinalMatch_4level"
-LEVELS = ["Top", "Middle1", "Middle2", "Bottom"]
-HOURS = [f"h{hour}" for hour in range(1, 25)]
-INDEX = pd.date_range("2005-01-01", "2011-12-31 23:00", freq="h")
+
+def load_final(workbook: Path, bottom: list[str], index: pd.DatetimeIndex) -> pd.DataFrame:
+    """Take h1 as midnight and preserve the retained meters in mapping order."""
+    from openpyxl import load_workbook
+
+    book = load_workbook(workbook, read_only=True, data_only=True)
+    raw = np.full((len(index), len(bottom)), np.nan)
+    columns = {name: i for i, name in enumerate(bottom)}
+    seen = set()
+    try:
+        rows = book.worksheets[0].iter_rows(values_only=True)
+        headers = list(next(rows))
+        meter, day = headers.index("meter_id"), headers.index("date")
+        hours = [headers.index(f"h{hour}") for hour in range(1, 25)]
+        for row in rows:
+            name = str(row[meter])
+            if name not in columns:
+                continue
+            stamp = pd.Timestamp(row[day])
+            if pd.isna(stamp) or stamp != stamp.normalize():
+                raise ValueError(f"invalid date for meter {name}")
+            if stamp < index[0] or stamp > index[-1]:
+                continue
+            offset = (stamp - index[0]).days * 24
+            if (offset, name) in seen:
+                raise ValueError(f"duplicate meter/day: {name}, {stamp}")
+            seen.add((offset, name))
+            raw[offset:offset + 24, columns[name]] = [row[h] for h in hours]
+    finally:
+        book.close()
+    missing = np.isnan(raw)
+    if (missing.sum() != 987 or missing.all(axis=1).sum() != 7
+            or missing[int(0.9 * len(index)):].any()):
+        raise ValueError("expected seven missing hours across all retained meters before test")
+    filled, _, _ = causal_fill(pd.DataFrame(raw, index=index, columns=bottom))
+    return filled
 
 
 def prepare(workbook, destination):
-    hierarchy_path = HERE / "hierarchy.csv"
-    hierarchy = pd.read_csv(hierarchy_path, dtype=str, keep_default_na=False)
-    groups = [hierarchy[level].drop_duplicates().tolist() for level in LEVELS]
-    if list(map(len, groups)) != [1, 2, 14, 141] or len(hierarchy) != 141:
-        raise ValueError("The retained-meter mapping does not match causal261017.")
-    bottom = groups[-1]
-    nodes = [node for level in groups for node in level]
-
-    loads = pd.read_excel(workbook, usecols=["meter_id", "date", *HOURS])
-    loads["meter_id"] = loads["meter_id"].astype(str)
-    loads = loads.loc[loads["meter_id"].isin(bottom)]
-    loads = loads.melt(id_vars=["meter_id", "date"], value_vars=HOURS, var_name="hour")
-    loads["timestamp"] = pd.to_datetime(loads["date"]) + pd.to_timedelta(
-        loads["hour"].str[1:].astype(int) - 1, unit="h"
-    )
-    raw = loads.pivot(index="timestamp", columns="meter_id", values="value")
-    raw = raw.reindex(index=INDEX, columns=bottom)
-    filled, _, lineage = causal_fill(raw)
-    if len(lineage) != 987 or max(row["position"] for row in lineage) >= int(0.9 * len(INDEX)):
-        raise ValueError("The supplied workbook does not match the frozen missing-data pattern.")
-
-    matrix = np.vstack([
-        hierarchy[level].to_numpy() == node
-        for level, names in zip(LEVELS, groups)
-        for node in names
-    ]).astype(np.int64)
-    all_loads = filled.to_numpy() @ matrix.T
-    normalized, parameters = normalize_train_only(all_loads)
-    parameters["data_version_id"] = "causal261017"
-    positions = {node: index for index, node in enumerate(nodes)}
-    middle = groups[1] + groups[2]
-    metadata = {
-        "num_total_nodes": len(nodes),
-        "num_bottom_nodes": len(bottom),
-        "bottom_start_idx": len(nodes) - len(bottom),
-        "num_mid_nodes": len(middle),
-        "num_top_nodes": len(groups[0]),
-        "middle_levels": [[positions[node] for node in level] for level in groups[1:3]],
-        "top_nodes": groups[0],
-        "mid_nodes": middle,
-        "bottom_nodes": bottom,
-        "node_order": nodes,
-        "mid_to_bottom_indices": [
-            [positions[bottom[i]] for i in np.flatnonzero(matrix[positions[node]])]
-            for node in middle
-        ],
-    }
-
-    destination.mkdir(parents=True)
-    (destination / "hierarchy.csv").write_bytes(hierarchy_path.read_bytes())
-    (destination / "hierarchy_info.json").write_text(json.dumps(metadata, indent=2) + "\n")
-    np.savetxt(destination / "sum_matrix.csv", matrix, fmt="%d", delimiter=",")
-    pd.DataFrame(all_loads, index=INDEX, columns=nodes).to_csv(
-        destination / "load_final_filled.csv", index_label="timestamp"
-    )
-    np.save(destination / "node_values.npy", normalized)
-    np.save(destination / "normalization_params.npy", parameters)
+    # Keep the original script entry point available from a source checkout.
+    if not __package__:
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from data_preparation.prepare import prepare_dataset
+    from lagtcn.settings import FINAL
+    return prepare_dataset(FINAL, Path(workbook), output=destination)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("workbook", type=Path, help="Original load.xlsx from the final match")
-    parser.add_argument("--output", type=Path, default=Path("Data/versions/causal261017") / DATASET)
+    parser.add_argument("workbook", type=Path)
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args()
-    prepare(args.workbook, args.output)
+    print(prepare(args.workbook, args.output))

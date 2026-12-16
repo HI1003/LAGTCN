@@ -1,134 +1,127 @@
 # LAGTCN
 
-Official source code for **Hierarchical Electricity Load Forecasting: Multi-Graph Sources**.
+Official implementation of **Hierarchical Electricity Load Forecasting: Multi-Graph Sources**.
 
-This repository provides the implementation of the LAGTCN model, including
-the model architecture, data and graph pipeline, training and evaluation
-entry point, and the reported BU, TD-FP, and MinT-SHR reconciliation methods.
+[中文说明](README_zh-CN.md) · [Data preparation](data_preparation/README.md) · [Model](lagtcn/model.py) · [Reconciliation](lagtcn/reconciliation.py)
 
-[中文说明](README_zh-CN.md)
+LAGTCN forecasts hourly electricity load at every node in a hierarchy. The model uses
+the preceding 168 hours to predict the next 24. This repository covers the LAGTCN
+graph comparisons and three reconciliation methods. It does not distribute raw load
+data, trained weights or the other forecasting models in the study.
 
-## Source layout
+## Run the example
 
-```text
-lagtcn/
-├── model.py              LAGTCN architecture and forward pass
-├── data.py               GEFCom loading and leakage-safe 80/10/10 windows
-├── graphs.py             H/HG construction and S/A/D graph sources
-├── train.py              Training, validation, checkpointing, and evaluation
-├── metrics.py            Forecast and coherence metrics
-└── reconciliation.py     BU, TD-FP, and MinT-SHR
-data_preparation/          One preprocessing notebook per paper dataset
-examples/forward_pass.py  LAGTCN forward-pass example
-```
-
-The model implementation is in [`lagtcn/model.py`](lagtcn/model.py). The three
-post-hoc methods are all in
-[`lagtcn/reconciliation.py`](lagtcn/reconciliation.py).
-
-## Installation
-
-The code targets Python 3.10 and PyTorch 2.3.
+From a source checkout, use Python 3.10. For CUDA 12.1, substitute
+`requirements-cuda121.txt` for `requirements.txt`. The example and tests use synthetic
+inputs and need no competition data.
 
 ```bash
 conda create -n lagtcn python=3.10 -y
 conda activate lagtcn
-pip install -r requirements.txt
-```
-
-For the frozen CUDA 12.1 PyTorch wheel, use
-`requirements-cuda121.txt` instead.
-
-## Data
-
-Place each preprocessed dataset under `Data/`:
-
-```text
-Data/<dataset>/
-├── node_values.npy
-├── normalization_params.npy
-├── sum_matrix.csv
-├── hierarchy_info.json
-├── hierarchy.csv
-├── adj_hierarchy.npy
-├── adj_HGNN.npy
-└── <timestamped source CSV>
-```
-
-The three dataset names are `GEFCom2012_2level`,
-`GEFCom2017QualifyingMatch_3level`, and `GEFCom2017FinalMatch_4level`.
-Run the matching notebook in [`data_preparation/`](data_preparation/), then
-build the fixed H/HG graphs with:
-
-```bash
-python -m lagtcn.graphs Data/<dataset>
-```
-
-Raw datasets are not redistributed and remain subject to their providers'
-terms.
-
-The [GEFCom2017 final-match subset](data_preparation/GEFCom2017FinalMatch_4level/README.md) includes the retained-meter mapping and the `causal261017` data preparation entry point.
-
-## Training
-
-The training defaults are the paper protocol: a 168-hour input window, a
-24-hour direct forecast horizon, and physical batch size 128.
-
-```bash
-python -m lagtcn.train \
-  --data-root Data \
-  --dataset GEFCom2012_2level \
-  --graph-mode H \
-  --num-timesteps-in 168 \
-  --num-timesteps-out 24 \
-  --batch-size 128
-```
-
-Modes containing S, A, or D additionally require their validation-selected
-controls: `--static-threshold`, `--adaptive-top-k`, or
-`--dynamic-threshold`, respectively. The command writes the best checkpoint,
-configuration, metrics, validation predictions, and test base predictions to
-a timestamped directory below `Data/<dataset>/output/`.
-
-A 168→24 forward-pass example is also available:
-
-```bash
+python -m pip install -r requirements.txt
 python -m examples.forward_pass
+python -m unittest discover -s tests -v
 ```
 
-## Reconciliation
+The example prints `torch.Size([2, 5, 24])`. Run commands below from the checkout root.
 
-Set `RUN` to a completed training directory. BU and TD-FP use the test base
-forecast directly. MinT-SHR estimates its shrinkage covariance from the saved
-validation residuals and then applies it to the test forecast.
+## Prepare the data
+
+[Input formats and data sources](data_preparation/README.md) describe the completed
+2012 table, the eight ISO New England regional files and the original final-match
+workbook. Run the command for the dataset of interest. Each creates a new dataset
+directory, including the summing matrix, hierarchy metadata, H and HG graphs and
+normalized inputs. The notebooks call the same code. For Jupyter, follow the
+[kernel setup](data_preparation/README.md#outputs-and-checks).
 
 ```bash
-RUN=Data/GEFCom2012_2level/output/<run>
+python -m data_preparation.prepare --dataset GEFCom2012_2level --raw raw/Load_GEFCom2012.csv
+python -m data_preparation.prepare --dataset GEFCom2017QualifyingMatch_3level --raw raw/regions
 
-python -m lagtcn.reconciliation \
-  --method bu \
-  --base-archive "$RUN/base_predictions.npz" \
-  --sum-matrix Data/GEFCom2012_2level/sum_matrix.csv \
-  --output "$RUN/reconciled_bu.npz"
-
-python -m lagtcn.reconciliation \
-  --method td_fp \
-  --base-archive "$RUN/base_predictions.npz" \
-  --sum-matrix Data/GEFCom2012_2level/sum_matrix.csv \
-  --output "$RUN/reconciled_td_fp.npz"
-
-python -m lagtcn.reconciliation \
-  --method mint_shrink \
-  --base-archive "$RUN/base_predictions.npz" \
-  --validation-archive "$RUN/validation_predictions.npz" \
-  --sum-matrix Data/GEFCom2012_2level/sum_matrix.csv \
-  --output "$RUN/reconciled_mint_shrink.npz"
+python -m pip install openpyxl==3.1.5
+python -m data_preparation.prepare --dataset GEFCom2017FinalMatch_4level --raw raw/load.xlsx
 ```
 
-Every method clips or solves in bottom space and reconstructs all levels with
-`y = S b`, so its output is nonnegative and coherent by construction.
+The [final-match subset](data_preparation/GEFCom2017FinalMatch_4level/README.md)
+uses causal filling and lives under `Data/versions/causal261017`. The first two
+datasets live under `Data`. The training CLI selects these roots automatically.
 
-## Citation and license
+## Train and evaluate
 
-Please use [`CITATION.cff`](CITATION.cff). Code is released under the
-[MIT License](LICENSE).
+The [dataset settings](lagtcn/settings.py) supply the following defaults.
+Only controls for active graph sources are used.
+
+| Dataset | Width | Learning rate | S threshold | A top-k | D threshold |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| GEFCom2012_2level | 64 | 0.0005 | 0.5 | 16 | 0.6 |
+| GEFCom2017QualifyingMatch_3level | 128 | 0.001 | 0.9 | 4 | 0.95 |
+| GEFCom2017FinalMatch_4level | 128 | 0.0005 | 0.7 | 96 | 0.5 |
+
+Use `I`, `H`, `HG`, `S`, `A`, `D`, `H+S`, `H+A`, `H+D`, `S+A+D`, `H+S+A+D`.
+Repeat the desired configurations with seeds 42, 43 and 44 for the three-seed comparison.
+
+```bash
+python -m lagtcn.train --dataset GEFCom2012_2level --graph-mode H --seed 42 --output-dir runs/2012-H-42
+python -m lagtcn.train --dataset GEFCom2017QualifyingMatch_3level --graph-mode H+S+A+D --seed 43
+python -m lagtcn.train --data-root Data/versions/causal261017 --dataset GEFCom2017FinalMatch_4level --graph-mode H --seed 42
+```
+
+- **Inputs.** The split is chronological (80/10/10). All 24 target hours must belong
+  to one partition. The preceding input can cross its start. We fit a global z-score
+  to log(1 + load) on the training period only. For the patch branch we add the
+  within-window standardized series for each node when its population standard
+  deviation exceeds 1e-5. The full-window projection, graph inputs and last-value
+  residual reference retain the original normalized series.
+- **Architecture and training.** Patch length 24, stride 12, two blocks, two hops,
+  dropout 0.1 and batch size 128. Adam minimizes original-scale SmoothL1 loss for up to
+  150 epochs. We clip the global gradient norm at 5 before each optimizer step.
+  Early stopping uses 20 epochs of patience and the lowest validation loss.
+  Use `--deterministic` to request deterministic PyTorch operations.
+- **Graph controls.** I passes no messages between distinct nodes. H connects parents
+  and children. HG adds sibling and root-to-leaf links. S and D threshold absolute
+  cosine similarity on training histories and the current input window respectively.
+  A selects positive cosine neighbors from learned embeddings. S, A and D were tuned
+  separately at seed 42 using all-node, full-horizon validation WAPE with sMASE
+  breaking exact ties. Combined modes reuse the same values.
+- **Overrides.** Use `--validation-only` with `--static-threshold`, `--adaptive-top-k`
+  or `--dynamic-threshold` for a new search. The S and D grid is 0.5, 0.6, 0.7, 0.8,
+  0.9, 0.95, 0.99. The A grid is 0, 1, 2, 4, 8, 16, 32, 64, 96, 128 and N−1,
+  capped at N−1 and deduplicated, where N is the number of nodes.
+
+Each run needs a fresh output directory. The default is a timestamped directory
+under the dataset's `output/`. It contains `config.json`, training history,
+`best_model.pt`, graph gates, `metrics.json` and validation predictions.
+A full run also saves `base_predictions.npz` for test origins.
+
+## Reconcile the test forecasts
+
+The following Bash commands use the first training example. Use the same run's
+validation archive and the matching dataset's summing matrix.
+
+```bash
+RUN=runs/2012-H-42
+S=Data/GEFCom2012_2level/sum_matrix.csv
+python -m lagtcn.reconciliation --method bu --base-archive "$RUN/base_predictions.npz" --sum-matrix "$S" --output "$RUN/bu.npz"
+python -m lagtcn.reconciliation --method td_fp --base-archive "$RUN/base_predictions.npz" --sum-matrix "$S" --output "$RUN/td_fp.npz"
+python -m lagtcn.reconciliation --method mint_shrink --base-archive "$RUN/base_predictions.npz" --validation-archive "$RUN/validation_predictions.npz" --sum-matrix "$S" --output "$RUN/mint_shrink.npz"
+```
+
+BU clips negative bottom forecasts. TD-FP allocates the nonnegative system forecast
+directly to bottom nodes in proportion to their positive forecasts, using equal shares
+if the total is zero. MinT-SHR estimates a separate Ledoit–Wolf covariance for each
+lead from validation residuals and solves nonnegative least squares. All methods
+rebuild the hierarchy as `y = S b`. The CLI rejects overlapping validation and test
+targets. MinT-SHR requires both archives to include the split, run ID and summing
+matrix saved by this version. Use fresh output names. Each NPZ has JSON diagnostics and,
+for forecasts generated by this version, accuracy scores.
+
+## Read the scores
+
+[Metrics](lagtcn/metrics.py) use the original load CSV. Overall WAPE divides the sum
+of absolute errors across all origins, leads and nodes by the sum of absolute loads.
+`wape` is a fraction and `wape_pct` is a percentage. sMASE divides each node's MAE by
+its training-period lag-24 MAE and averages the ratios equally. The JSON also contains
+scores by lead and level (level 0 is the root). Estimate weights on validation only.
+Test observations are used for scoring.
+
+[Citation](CITATION.cff) · [MIT license](LICENSE)

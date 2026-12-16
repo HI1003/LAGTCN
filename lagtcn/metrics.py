@@ -9,6 +9,8 @@ def forecast_metrics(
     true_values: np.ndarray,
     predictions: np.ndarray,
     epsilon: float = 1e-8,
+    *,
+    scale: np.ndarray | None = None,
 ) -> dict[str, float]:
     """Return aggregate metrics for arrays shaped ``[samples,nodes,horizon]``."""
     true_values = np.asarray(true_values, dtype=np.float64)
@@ -21,10 +23,13 @@ def forecast_metrics(
         raise ValueError("metric inputs contain NaN or Inf")
     errors = predictions - true_values
     absolute_errors = np.abs(errors)
-    return {
+    # Pool all included origins, nodes and leads before dividing.
+    wape = float(absolute_errors.sum() / max(np.abs(true_values).sum(), epsilon))
+    result = {
         "mae": float(absolute_errors.mean()),
         "rmse": float(np.sqrt(np.mean(errors**2))),
-        "wape": float(absolute_errors.sum() / max(np.abs(true_values).sum(), epsilon)),
+        "wape": wape,
+        "wape_pct": 100.0 * wape,
         "smape": float(
             np.mean(
                 2.0
@@ -33,6 +38,47 @@ def forecast_metrics(
             )
         ),
     }
+
+    if scale is not None:
+        scale = np.asarray(scale, dtype=np.float64)
+        if (scale.shape != (true_values.shape[1],) or not np.isfinite(scale).all()
+                or (scale <= 0).any()):
+            raise ValueError("expected a positive training scale per node")
+        result["smase"] = float(np.mean(absolute_errors.mean(axis=(0, 2)) / scale))
+    return result
+
+
+def seasonal_scale(train_values: np.ndarray) -> np.ndarray:
+    """Node-wise absolute 24-hour seasonal errors using original training loads."""
+    values = np.asarray(train_values, dtype=np.float64)
+    if values.ndim != 2 or len(values) <= 24:
+        raise ValueError("need more than 24 training hours per node")
+    scale = np.abs(values[24:] - values[:-24]).mean(axis=0)
+    if not np.isfinite(scale).all() or (scale <= 0).any():
+        raise ValueError("sMASE is undefined for a nonpositive or invalid training scale")
+    return scale
+
+
+def score_forecast(truth, predictions, matrix, scale, level_ids):
+    """Overall and per-level scores, plus the all-node profile by lead."""
+    levels = np.asarray(level_ids)
+    if levels.shape != (truth.shape[1],):
+        raise ValueError("level IDs must match node count")
+    return {
+        **forecast_metrics(truth, predictions, scale=scale),
+        **coherence_metrics(predictions, matrix),
+        "by_level": {
+            str(int(level)): forecast_metrics(
+                truth[:, levels == level, :], predictions[:, levels == level, :],
+                scale=scale[levels == level],
+            ) for level in np.unique(levels)
+        },
+        "by_lead": {
+            str(h + 1): forecast_metrics(truth[:, :, h:h+1], predictions[:, :, h:h+1], scale=scale)
+            for h in range(truth.shape[-1])
+        },
+    }
+
 
 def coherence_metrics(
     predictions: np.ndarray,

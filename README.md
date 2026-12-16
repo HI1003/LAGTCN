@@ -132,4 +132,4 @@ repair affects 41 of 3,937 test origins. In the final match, one repaired hour
 falls in validation and none in test. With a new build, `target_coverage` reports
 how many scored targets depend on repairs. See [masks and sources](data_preparation/README.md#repair-records-and-scores).
 
-[Citation](CITATION.cff) · [MIT license](LICENSE)
+[MIT license](LICENSE)

@@ -117,4 +117,4 @@ JSON 还给出分时距和分层结果，层级 0 为根节点。调和权重只
 新版数据会在评分结果的 `target_coverage` 中列出受影响的起点数和目标数量。
 [补值记录与来源说明](data_preparation/README.md#repair-records-and-scores)列出了统计口径。
 
-[引用信息](CITATION.cff) · [MIT 许可证](LICENSE)
+[MIT 许可证](LICENSE)

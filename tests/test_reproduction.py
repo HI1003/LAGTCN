@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from zipfile import ZipFile
 
 import numpy as np
 import pandas as pd
@@ -13,7 +14,9 @@ import torch
 from sklearn.covariance import LedoitWolf
 
 from data_preparation.GEFCom2017FinalMatch_4level.causal_data import causal_fill
-from data_preparation.prepare import check_hourly, load_qualifying, normalize_train_only
+from data_preparation.prepare import (
+    _competition_days, check_hourly, load_qualifying, normalize_train_only, prepare_dataset,
+)
 from lagtcn import LAGTCN, graphs, reconciliation as rec, train
 from lagtcn.data import HierarchicalLoadDataset
 from lagtcn.metrics import forecast_metrics, seasonal_scale
@@ -55,6 +58,8 @@ class ReproductionTests(unittest.TestCase):
             )
             self.assertEqual(tuple(map(len, graphs.hierarchy_levels(paths))), spec.levels)
             matrix = graphs.summing_matrix(paths, order)
+            published = np.loadtxt(ROOT / "data_preparation" / name / "sum_matrix.csv", delimiter=",")
+            np.testing.assert_array_equal(published, matrix)
             np.testing.assert_array_equal(matrix[-len(paths):], np.eye(len(paths)))
             for mode in graphs.VALID_GRAPH_MODES:
                 args = train._parse_args(["--dataset", name, "--graph-mode", mode])
@@ -85,6 +90,43 @@ class ReproductionTests(unittest.TestCase):
                                       expected)
         actual = graphs.build_threshold_similarity_adj_torch(torch.from_numpy(scores), **kwargs)
         np.testing.assert_array_equal(actual.numpy(), expected)
+
+    def test_published_2012_gap(self):
+        hours = [f"h{i}" for i in range(1, 25)]
+        keys = ["zone_id", "year", "month", "day"]
+        rows = [[1, year, 6, 30, *([year - 2003] * 24)] for year in range(2004, 2008)]
+        rows.append([1, 2008, 6, 30, *([8] * 6), *([None] * 18)])
+        rows[0][-1] = None
+        history = pd.DataFrame(rows, columns=keys + hours)
+        solution = pd.DataFrame([[1, 2004, 6, 30, *([1] * 24)]], columns=keys + hours)
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "GEFCom2012.zip"
+            with ZipFile(source, "w") as archive:
+                for name, frame in [("history", history), ("solution", solution)]:
+                    archive.writestr(f"GEFCOM2012_Data/Load/Load_{name}.csv",
+                                     frame.to_csv(index=False))
+            result = _competition_days(source, ["1"], hours)
+            day = result.loc[("1", 2008, 6, 30)]
+            np.testing.assert_array_equal(day.to_numpy(), [8] * 6 + [2.5] * 18)
+
+    def test_local_data_layout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / LOAD_2012
+            fixture(folder)
+            flat = HierarchicalLoadDataset(folder)
+            files = [p for p in folder.iterdir() if p.name not in {"hierarchy.csv", "sum_matrix.csv"}]
+            prepared = folder / "processed"
+            prepared.mkdir()
+            for file in files:
+                file.rename(prepared / file.name)
+            for directory in (folder, prepared):
+                ds = HierarchicalLoadDataset(directory)
+                np.testing.assert_array_equal(ds.values, flat.values)
+                np.testing.assert_array_equal(ds.sum_matrix, flat.sum_matrix)
+                self.assertEqual(ds.node_names, flat.node_names)
+                self.assertEqual(graphs.write_structural_graphs(directory)[0].parent, prepared)
+            with self.assertRaises(FileExistsError):
+                prepare_dataset(LOAD_2012, output=prepared)
 
     def test_qualifying_inputs(self):
         index = pd.date_range("2005-01-01", periods=3, freq="h")

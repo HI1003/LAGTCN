@@ -24,22 +24,27 @@ python -m unittest discover -s tests -v
 
 ## 准备数据
 
-按[原始文件格式和来源](data_preparation/README.md)准备两层的完整负荷表、三层的八个区域文件
-或四层的原始工作簿。运行所需数据集的命令即可。程序在新目录中生成求和矩阵、层级元数据、
-H 和 HG 邻接矩阵及标准化输入。各 Notebook 调用相同的处理程序。
-使用 Jupyter 时，请先[安装并注册内核](data_preparation/README.md#outputs-and-checks)。
+按下表的下载说明，将原始压缩包保存到对应数据集的 `raw/` 目录。运行相应命令或
+[使用 Notebook](data_preparation/README.md#outputs-and-checks) 即可生成本地数据。
+
+| 数据集 | 下载说明 | 本地输出 | 层级结构 | 求和矩阵 |
+| --- | --- | --- | --- | --- |
+| GEFCom2012 | [GEFCom2012.zip](data_preparation/GEFCom2012_2level/raw/) | [processed/](data_preparation/GEFCom2012_2level/processed/) | [2 层](data_preparation/GEFCom2012_2level/hierarchy.csv) | [21 × 20](data_preparation/GEFCom2012_2level/sum_matrix.csv) |
+| GEFCom2017 资格赛 | [Data.zip](data_preparation/GEFCom2017QualifyingMatch_3level/raw/) | [processed/](data_preparation/GEFCom2017QualifyingMatch_3level/processed/) | [3 层](data_preparation/GEFCom2017QualifyingMatch_3level/hierarchy.csv) | [15 × 8](data_preparation/GEFCom2017QualifyingMatch_3level/sum_matrix.csv) |
+| GEFCom2017 终赛 | [Data.zip](data_preparation/GEFCom2017FinalMatch_4level/raw/) | [processed/](data_preparation/GEFCom2017FinalMatch_4level/processed/) | [4 层](data_preparation/GEFCom2017FinalMatch_4level/hierarchy.csv) | [158 × 141](data_preparation/GEFCom2017FinalMatch_4level/sum_matrix.csv) |
 
 ```bash
-python -m data_preparation.prepare --dataset GEFCom2012_2level --raw raw/Load_GEFCom2012.csv
-python -m data_preparation.prepare --dataset GEFCom2017QualifyingMatch_3level --raw raw/regions
+python -m data_preparation.prepare --dataset GEFCom2012_2level
 
-python -m pip install openpyxl==3.1.5
-python -m data_preparation.prepare --dataset GEFCom2017FinalMatch_4level --raw raw/load.xlsx
+python -m pip install openpyxl==3.1.5 xlrd==2.0.1
+python -m data_preparation.prepare --dataset GEFCom2017QualifyingMatch_3level
+python -m data_preparation.prepare --dataset GEFCom2017FinalMatch_4level
 ```
 
-[四层终赛子集](data_preparation/GEFCom2017FinalMatch_4level/README.md)
-采用因果补值，使用 `Data/versions/causal261017`。其余两个数据集使用 `Data`。
-训练程序按数据集自动选择根目录。
+两个 2017 数据集可以共用一份压缩包，运行时加上 `--raw path/to/Data.zip` 即可。
+训练程序自动读取 `data_preparation/<数据集>/processed/`。缺失值处理、区域数据格式和
+四层终赛子集 `causal261017` 的说明见[数据准备](data_preparation/README.md)。
+
 
 ## 训练与评估
 
@@ -57,7 +62,7 @@ python -m data_preparation.prepare --dataset GEFCom2017FinalMatch_4level --raw r
 ```bash
 python -m lagtcn.train --dataset GEFCom2012_2level --graph-mode H --seed 42 --output-dir runs/2012-H-42
 python -m lagtcn.train --dataset GEFCom2017QualifyingMatch_3level --graph-mode H+S+A+D --seed 43
-python -m lagtcn.train --data-root Data/versions/causal261017 --dataset GEFCom2017FinalMatch_4level --graph-mode H --seed 42
+python -m lagtcn.train --dataset GEFCom2017FinalMatch_4level --graph-mode H --seed 42
 ```
 
 - **输入。** 按时间先后划分 80% 训练、10% 验证、10% 测试。全部 24 个目标小时必须位于同一区间，
@@ -86,7 +91,7 @@ python -m lagtcn.train --data-root Data/versions/causal261017 --dataset GEFCom20
 
 ```bash
 RUN=runs/2012-H-42
-S=Data/GEFCom2012_2level/sum_matrix.csv
+S=data_preparation/GEFCom2012_2level/sum_matrix.csv
 python -m lagtcn.reconciliation --method bu --base-archive "$RUN/base_predictions.npz" --sum-matrix "$S" --output "$RUN/bu.npz"
 python -m lagtcn.reconciliation --method td_fp --base-archive "$RUN/base_predictions.npz" --sum-matrix "$S" --output "$RUN/td_fp.npz"
 python -m lagtcn.reconciliation --method mint_shrink --base-archive "$RUN/base_predictions.npz" --validation-archive "$RUN/validation_predictions.npz" --sum-matrix "$S" --output "$RUN/mint_shrink.npz"

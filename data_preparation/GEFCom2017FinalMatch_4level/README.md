@@ -5,21 +5,17 @@ The study uses the `causal261017` version. [The mapping](hierarchy.csv) specifie
 covers the retained meters. Row order determines the bottom columns of the summing
 matrix.
 
-Download the original final-match `load.xlsx` from the
-[organizers' release page](https://blog.drhongtao.com/2019/04/gefcom2017-hierarchical-probabilistic-load-forecasting.html).
-Put it in `raw/` and run these commands from the repository root after installing the
-[core requirements](../../README.md).
+Follow the [download instructions](raw/README.md). From the repository root, install
+the [core requirements](../../README.md), then run the following commands.
 
 ```bash
 python -m pip install openpyxl==3.1.5
-python -m data_preparation.prepare --dataset GEFCom2017FinalMatch_4level --raw raw/load.xlsx
-python -m lagtcn.train --dataset GEFCom2017FinalMatch_4level --data-root Data/versions/causal261017 --graph-mode H --seed 42
+python -m data_preparation.prepare --dataset GEFCom2017FinalMatch_4level
+python -m lagtcn.train --dataset GEFCom2017FinalMatch_4level --graph-mode H --seed 42
 ```
 
-The CLI, the notebook and the original `prepare_causal261017.py` entry point all call
-the same builder. Use one of them. A second build needs a fresh output directory.
-The default is `Data/versions/causal261017/GEFCom2017FinalMatch_4level`.
-Both H and HG are generated during preparation.
+The CLI and the [notebook](DataProcessing.ipynb) write to [processed/](processed/README.md).
+The [summing matrix](sum_matrix.csv) follows the same node order as the mapping.
 
 The first sheet must contain `meter_id`, `date` and `h1` through `h24` (h1 is 00:00).
 The builder uses a naive hourly grid from January 2005 through December 2011, with

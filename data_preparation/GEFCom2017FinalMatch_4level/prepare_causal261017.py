@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from io import BytesIO
 from pathlib import Path
 
 import numpy as np
@@ -13,7 +14,7 @@ else:
     from causal_data import causal_fill
 
 
-def load_final(workbook: Path, bottom: list[str], index: pd.DatetimeIndex) -> pd.DataFrame:
+def load_final(workbook: Path | BytesIO, bottom: list[str], index: pd.DatetimeIndex) -> pd.DataFrame:
     """Take h1 as midnight and preserve the retained meters in mapping order."""
     from openpyxl import load_workbook
 
@@ -27,7 +28,10 @@ def load_final(workbook: Path, bottom: list[str], index: pd.DatetimeIndex) -> pd
         meter, day = headers.index("meter_id"), headers.index("date")
         hours = [headers.index(f"h{hour}") for hour in range(1, 25)]
         for row in rows:
-            name = str(row[meter])
+            # The organizer's workbook uses zero-padded text IDs, e.g. 0010.
+            name = str(row[meter]).strip()
+            if name.isdecimal():
+                name = str(int(name))
             if name not in columns:
                 continue
             stamp = pd.Timestamp(row[day])

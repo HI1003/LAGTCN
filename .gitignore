@@ -30,9 +30,17 @@ checkpoints/
 *.xls
 *.xlsx
 
-# Keep preprocessing notebooks even though generated arrays are ignored.
-!data_preparation/**/
-!data_preparation/**/*.ipynb
+# Keep only the download and preparation instructions in the two local data folders.
+!/data_preparation/*/raw/
+/data_preparation/*/raw/*
+/data_preparation/*/processed/*
+!/data_preparation/*/raw/README.md
+!/data_preparation/*/processed/README.md
+/data_preparation/*/output/
+/data_preparation/*/.prepare-*/
+/data_preparation/*/*.csv
+!/data_preparation/*/hierarchy.csv
+!/data_preparation/*/sum_matrix.csv
 
 build/
 dist/

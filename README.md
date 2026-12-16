@@ -26,24 +26,29 @@ The example prints `torch.Size([2, 5, 24])`. Run commands below from the checkou
 
 ## Prepare the data
 
-[Input formats and data sources](data_preparation/README.md) describe the completed
-2012 table, the eight ISO New England regional files and the original final-match
-workbook. Run the command for the dataset of interest. Each creates a new dataset
-directory, including the summing matrix, hierarchy metadata, H and HG graphs and
-normalized inputs. The notebooks call the same code. For Jupyter, follow the
-[kernel setup](data_preparation/README.md#outputs-and-checks).
+Choose a dataset and follow its download instructions. Save the original ZIP in
+the corresponding `raw/` directory. Run the relevant command below or use the
+[notebook](data_preparation/README.md#outputs-and-checks).
+
+| Dataset | Source | Local outputs | Hierarchy | Summing matrix |
+| --- | --- | --- | --- | --- |
+| GEFCom2012 | [GEFCom2012.zip](data_preparation/GEFCom2012_2level/raw/) | [processed/](data_preparation/GEFCom2012_2level/processed/) | [2 levels](data_preparation/GEFCom2012_2level/hierarchy.csv) | [21 × 20](data_preparation/GEFCom2012_2level/sum_matrix.csv) |
+| GEFCom2017 qualifying | [Data.zip](data_preparation/GEFCom2017QualifyingMatch_3level/raw/) | [processed/](data_preparation/GEFCom2017QualifyingMatch_3level/processed/) | [3 levels](data_preparation/GEFCom2017QualifyingMatch_3level/hierarchy.csv) | [15 × 8](data_preparation/GEFCom2017QualifyingMatch_3level/sum_matrix.csv) |
+| GEFCom2017 final | [Data.zip](data_preparation/GEFCom2017FinalMatch_4level/raw/) | [processed/](data_preparation/GEFCom2017FinalMatch_4level/processed/) | [4 levels](data_preparation/GEFCom2017FinalMatch_4level/hierarchy.csv) | [158 × 141](data_preparation/GEFCom2017FinalMatch_4level/sum_matrix.csv) |
 
 ```bash
-python -m data_preparation.prepare --dataset GEFCom2012_2level --raw raw/Load_GEFCom2012.csv
-python -m data_preparation.prepare --dataset GEFCom2017QualifyingMatch_3level --raw raw/regions
+python -m data_preparation.prepare --dataset GEFCom2012_2level
 
-python -m pip install openpyxl==3.1.5
-python -m data_preparation.prepare --dataset GEFCom2017FinalMatch_4level --raw raw/load.xlsx
+python -m pip install openpyxl==3.1.5 xlrd==2.0.1
+python -m data_preparation.prepare --dataset GEFCom2017QualifyingMatch_3level
+python -m data_preparation.prepare --dataset GEFCom2017FinalMatch_4level
 ```
 
-The [final-match subset](data_preparation/GEFCom2017FinalMatch_4level/README.md)
-uses causal filling and lives under `Data/versions/causal261017`. The first two
-datasets live under `Data`. The training CLI selects these roots automatically.
+Both 2017 datasets use the same download. Pass `--raw path/to/Data.zip` to reuse
+a single copy. The builder writes to `data_preparation/<dataset>/processed/`.
+Training reads that directory automatically. See [data preparation](data_preparation/README.md)
+for the gap handling, regional exports and final-match `causal261017` subset.
+
 
 ## Train and evaluate
 
@@ -62,7 +67,7 @@ Repeat the desired configurations with seeds 42, 43 and 44 for the three-seed co
 ```bash
 python -m lagtcn.train --dataset GEFCom2012_2level --graph-mode H --seed 42 --output-dir runs/2012-H-42
 python -m lagtcn.train --dataset GEFCom2017QualifyingMatch_3level --graph-mode H+S+A+D --seed 43
-python -m lagtcn.train --data-root Data/versions/causal261017 --dataset GEFCom2017FinalMatch_4level --graph-mode H --seed 42
+python -m lagtcn.train --dataset GEFCom2017FinalMatch_4level --graph-mode H --seed 42
 ```
 
 - **Inputs.** The split is chronological (80/10/10). All 24 target hours must belong
@@ -99,7 +104,7 @@ validation archive and the matching dataset's summing matrix.
 
 ```bash
 RUN=runs/2012-H-42
-S=Data/GEFCom2012_2level/sum_matrix.csv
+S=data_preparation/GEFCom2012_2level/sum_matrix.csv
 python -m lagtcn.reconciliation --method bu --base-archive "$RUN/base_predictions.npz" --sum-matrix "$S" --output "$RUN/bu.npz"
 python -m lagtcn.reconciliation --method td_fp --base-archive "$RUN/base_predictions.npz" --sum-matrix "$S" --output "$RUN/td_fp.npz"
 python -m lagtcn.reconciliation --method mint_shrink --base-archive "$RUN/base_predictions.npz" --validation-archive "$RUN/validation_predictions.npz" --sum-matrix "$S" --output "$RUN/mint_shrink.npz"

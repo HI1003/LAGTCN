@@ -10,7 +10,7 @@ import torch
 from torch.utils.data import Dataset
 
 from .graphs import checked_hierarchy
-from .settings import FINAL, SETTINGS
+from .settings import FINAL, SETTINGS, dataset_paths
 
 RAW_CSV_BY_DATASET = {name: spec.csv_name for name, spec in SETTINGS.items()}
 TARGET_TIMESTAMP_SPLIT_VERSION = "target_timestamp_80_10_10_v1"
@@ -73,10 +73,15 @@ class HierarchicalLoadDataset:
         adjacency_file: str = "adj_hierarchy.npy",
         raw_csv_file: str | None = None,
     ) -> None:
-        self.dataset_dir = Path(dataset_dir)
+        structure, self.dataset_dir = dataset_paths(Path(dataset_dir))
         if not self.dataset_dir.is_dir():
             raise FileNotFoundError(f"dataset directory not found: {self.dataset_dir}")
 
+        if not (self.dataset_dir / value_file).is_file():
+            raise FileNotFoundError(
+                f"Missing {self.dataset_dir / value_file}. Prepare the dataset first with "
+                f"python -m data_preparation.prepare --dataset {structure.name}"
+            )
         self.values = np.load(self.dataset_dir / value_file).astype(np.float32)
         if self.values.ndim != 3:
             raise ValueError(
@@ -112,7 +117,7 @@ class HierarchicalLoadDataset:
         self.norm_params = params
         self._configure_normalization(params)
 
-        dataset_name = self.dataset_dir.name
+        dataset_name = structure.name
         csv_name = raw_csv_file or RAW_CSV_BY_DATASET.get(dataset_name)
         if not csv_name:
             raise ValueError(

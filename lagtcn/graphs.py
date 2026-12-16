@@ -11,6 +11,8 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from .settings import dataset_paths
+
 
 FINAL_GRAPH_SOURCE_POLICY = "source_specific_threshold_topk_v2"
 INFORMATIVE_GRAPH_SOURCES = ("hierarchy", "similarity", "adaptive", "dynamic")
@@ -265,9 +267,10 @@ def build_structural_adjacencies(
 
 def checked_hierarchy(dataset_dir: Path):
     """Check the level IDs and matrix against the original mapping before use."""
-    paths, node_order = load_hierarchy_paths(dataset_dir / "hierarchy.csv")
+    structure, prepared = dataset_paths(dataset_dir)
+    paths, node_order = load_hierarchy_paths(structure / "hierarchy.csv")
     metadata = json.loads(
-        (dataset_dir / "hierarchy_info.json").read_text(encoding="utf-8")
+        (prepared / "hierarchy_info.json").read_text(encoding="utf-8")
     )
     declared_order = [str(value) for value in metadata.get("node_order", [])]
     if declared_order != node_order:
@@ -276,7 +279,7 @@ def checked_hierarchy(dataset_dir: Path):
     expected = [[positions[node] for node in level] for level in hierarchy_levels(paths)[1:-1]]
     if metadata.get("middle_levels") != expected:
         raise ValueError("middle_levels disagree with hierarchy.csv")
-    matrix = np.loadtxt(dataset_dir / "sum_matrix.csv", delimiter=",", ndmin=2)
+    matrix = np.loadtxt(structure / "sum_matrix.csv", delimiter=",", ndmin=2)
     if not np.array_equal(matrix, summing_matrix(paths, node_order)):
         raise ValueError("sum_matrix.csv does not match the ordered hierarchy")
 
@@ -287,8 +290,9 @@ def write_structural_graphs(dataset_dir: str | Path) -> tuple[Path, Path]:
     """Validate hierarchy metadata and save both adjacency matrices."""
     dataset_dir = Path(dataset_dir)
     _, _, (hierarchy, enhanced) = checked_hierarchy(dataset_dir)
-    hierarchy_path = dataset_dir / "adj_hierarchy.npy"
-    enhanced_path = dataset_dir / "adj_HGNN.npy"
+    _, prepared = dataset_paths(dataset_dir)
+    hierarchy_path = prepared / "adj_hierarchy.npy"
+    enhanced_path = prepared / "adj_HGNN.npy"
     np.save(hierarchy_path, hierarchy)
     np.save(enhanced_path, enhanced)
     return hierarchy_path, enhanced_path

@@ -11,6 +11,8 @@ import argparse
 import contextlib
 import json
 import multiprocessing as mp
+import os
+import tempfile
 import time
 from pathlib import Path
 
@@ -483,6 +485,27 @@ def validation_weights(base: dict, validation: dict) -> np.ndarray:
     return estimate_mint_shrink_weight(validation["predictions"], validation["true_values"])
 
 
+def _save_outputs(output: Path, archive: dict, diagnostics: dict) -> None:
+    """Stage both files, publishing the forecast last without overwriting a run."""
+    report = output.with_suffix(".json")
+    text = json.dumps(diagnostics, indent=2, allow_nan=False) + "\n"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output.parent, prefix=".lagtcn-") as folder:
+        staged_npz = Path(folder) / "forecast.npz"
+        staged_json = Path(folder) / "diagnostics.json"
+        np.savez_compressed(staged_npz, **archive)
+        staged_json.write_text(text, encoding="utf-8")
+        # Same-directory hard links publish complete files and fail if a
+        # concurrent writer has already claimed either name.
+        os.link(staged_json, report)
+        try:
+            os.link(staged_npz, output)
+        except BaseException:
+            if report.exists() and report.samefile(staged_json):
+                report.unlink()
+            raise
+
+
 def main(argv: list[str] | None = None) -> None:
     """Command-line interface for reconciling a saved LAGTCN forecast."""
     parser = argparse.ArgumentParser(description="Apply BU, TD-FP, or MinT-SHR")
@@ -548,13 +571,9 @@ def main(argv: list[str] | None = None) -> None:
             base_archive["seasonal_scale"], base_archive["level_ids"],
             observed_mask=base_archive.get("observed_mask"),
         )
-    args.output.parent.mkdir(parents=True, exist_ok=True)
     base_archive["predictions"] = reconciled
     base_archive["method"] = args.method
-    np.savez_compressed(args.output, **base_archive)
-    diagnostics_path.write_text(
-        json.dumps(diagnostics, indent=2, allow_nan=False) + "\n", encoding="utf-8"
-    )
+    _save_outputs(args.output, base_archive, diagnostics)
 
 
 if __name__ == "__main__":

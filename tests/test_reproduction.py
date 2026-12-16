@@ -18,7 +18,7 @@ from data_preparation.GEFCom2017FinalMatch_4level.causal_data import causal_fill
 from data_preparation.prepare import (
     _competition_days, check_hourly, load_qualifying, normalize_train_only, prepare_dataset,
 )
-from lagtcn import LAGTCN, graphs, reconciliation as rec, train
+from lagtcn import LAGTCN, graphs, load_checkpoint, reconciliation as rec, train
 from lagtcn.data import HierarchicalLoadDataset
 from lagtcn.metrics import forecast_metrics, seasonal_scale
 from lagtcn.provenance import write_provenance
@@ -135,13 +135,27 @@ class ReproductionTests(unittest.TestCase):
             folder = Path(tmp) / LOAD_2012
             fixture(folder)
             params = folder / "normalization_params.json"
-            np.save(folder / "normalization_params.npy", json.loads(params.read_text()))
+            legacy = json.loads(params.read_text())
+            legacy["mean"] = np.float64(legacy["mean"])
+            legacy["train_T"] = np.int64(legacy["train_T"])
+            legacy["metadata"] = {"scales": [np.float64(0.5), np.array([1, 2])]}
+            np.save(folder / "normalization_params.npy", legacy)
             params.unlink()
             with self.assertRaisesRegex(ValueError, "trusted legacy"):
                 HierarchicalLoadDataset(folder)
             ds = HierarchicalLoadDataset(folder, trust_legacy_params=True)
             self.assertIsNone(ds.observed_mask)
             self.assertIsNone(ds.build_id)
+            out = folder / "run"
+            flags = ["train", "--device", "cpu", "--epochs", "1", "--data-root", tmp,
+                     "--output-dir", str(out), "--trust-legacy-params", "--validation-only"]
+            with patch.object(sys, "argv", flags):
+                train.main()
+            loaded = load_checkpoint(out / "best_model.pt")
+            self.assertEqual(loaded.norm_mean, float(legacy["mean"]))
+            normalization = json.loads((out / "config.json").read_text())["normalization"]
+            self.assertEqual(normalization["metadata"]["scales"], [0.5, [1, 2]])
+            self.assertFalse((out / "base_predictions.npz").exists())
 
     def test_qualifying_inputs(self):
         index = pd.date_range("2005-01-01", periods=3, freq="h")
@@ -221,6 +235,62 @@ class ReproductionTests(unittest.TestCase):
             self.assertTrue(all(torch.isfinite(p.grad).all() for p in m.parameters()
                                 if p.grad is not None))
 
+    def test_initialization_order_and_patch_coverage(self):
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(42)
+            # The original shared backbone initialized these before the patch layer.
+            torch.nn.Linear(64, 24)
+            torch.nn.Linear(1, 64)
+            torch.nn.GRU(64, 64, num_layers=2, batch_first=True)
+            expected = torch.nn.Linear(24, 64)
+            torch.manual_seed(42)
+            model = LAGTCN(3, 1, 64, 24, 2, 0., 1., 168)
+            self.assertTrue(torch.equal(model.patch_proj.weight, expected.weight))
+            self.assertFalse(any(isinstance(m, torch.nn.GRU) for m in model.modules()))
+        for length, stride in [(24, 10), (24, 36), (24, 0), (169, 1), (0, 1)]:
+            with self.subTest(length=length, stride=stride):
+                with self.assertRaises(ValueError):
+                    LAGTCN(3, 1, 64, 24, 2, 0., 1., 168, length, stride)
+                with patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+                    train._parse_args(["--patch-len", str(length), "--patch-stride", str(stride)])
+
+    def test_graph_configuration_is_transactional(self):
+        model = LAGTCN(3, 1, 64, 24, 2, 0., 1., 168).eval()
+        model.set_graph_config({"graph_mode": "H"})
+        model.set_static_graph_sources(np.eye(3))
+        before = model.graph_config.copy()
+        x = torch.randn(1, 3, 1, 168)
+        prediction = model(x)
+        rng = torch.get_rng_state()
+        for mode in ("H+A", "HG"):
+            with self.assertRaises(RuntimeError):
+                model.set_graph_config({"graph_mode": mode, "adaptive_top_k": 1})
+        with self.assertRaises(ValueError):
+            model.set_graph_config({"graph_mode": "H", "sim_type": "bad"})
+        with self.assertRaises(ValueError):
+            model.set_static_graph_sources(np.ones((3, 3)), np.eye(4))
+        self.assertEqual(model.graph_config, before)
+        self.assertIsNone(model.adaptive_emb)
+        self.assertFalse(model.use_adaptive)
+        self.assertTrue(torch.equal(rng, torch.get_rng_state()))
+        self.assertTrue(torch.equal(model(x), prediction))
+        self.assertTrue(torch.equal(model.hierarchy_source_adj, torch.eye(3)))
+
+    def test_similarity_controls(self):
+        values = np.array([[1e-10, -1., 0.], [0., 0., 0.]], dtype=np.float32)
+        signed = np.array([[1., -1., 0.], [-1., 1., 0.], [0., 0., 1.]])
+        np.testing.assert_array_equal(graphs.compute_similarity_numpy(values), abs(signed))
+        result = LAGTCN._similarity(torch.from_numpy(values.T), "cosine", use_abs=False)
+        np.testing.assert_array_equal(result.numpy(), signed)
+        flags = ["--graph-mode", "H+S+A+D", "--sim-type", "pearson"]
+        args = train._parse_args(flags + ["--adaptive-sim-type", "cosine"])
+        self.assertEqual((args.static_sim_type, args.adaptive_sim_type, args.dynamic_sim_type),
+                         ("pearson", "cosine", "pearson"))
+        for flag, value in (("--static-sim-type", "cosine"), ("--dynamic-threshold", "0.5"),
+                            ("--adaptive-top-k", "1")):
+            with self.subTest(flag=flag), patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+                train._parse_args(["--graph-mode", "H", flag, value])
+
     def test_score_and_covariance(self):
         truth = np.array([[[1., 9.]]])
         values = forecast_metrics(truth, np.array([[[0., 9.]]]), scale=np.array([2.]))
@@ -260,10 +330,13 @@ class ReproductionTests(unittest.TestCase):
             out = folder / "run"
             args = ["train", "--device", "cpu", "--epochs", "1", "--batch-size", "4",
                     "--data-root", tmp, "--output-dir", str(out), "--gradient-accumulation-steps", "3"]
-            with patch.object(sys, "argv", args):
+            with patch.object(sys, "argv", args), patch(
+                "torch.nn.utils.clip_grad_norm_", side_effect=AssertionError("unexpected clipping")
+            ):
                 train.main()
             config = json.loads((out / "config.json").read_text())
-            self.assertEqual(config["max_grad_norm"], 5.0)
+            self.assertIsNone(config["max_grad_norm"])
+            self.assertEqual(load_checkpoint(out / "best_model.pt").hier_level_ids.tolist(), [0, 1, 1])
             scores = json.loads((out / "metrics.json").read_text())
             for split in ("validation", "test"):
                 self.assertEqual(scores[split]["build_id"], config["build_id"])
@@ -302,6 +375,71 @@ class ReproductionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "same file"):
                 rec.main([*common, "--method", "mint_shrink", "--validation-archive",
                           str(base), "--output", str(out / "reject.npz")])
+
+
+    def test_graph_training_and_standalone_reload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / LOAD_2012
+            fixture(folder)
+            data = HierarchicalLoadDataset(folder)
+            test = data.make_splits()[2]
+            for mode in ("HG", "H+S+A+D"):
+                flags = ["train", "--device", "cpu", "--epochs", "1", "--batch-size", "8",
+                         "--data-root", tmp, "--graph-mode", mode, "--seed", "43"]
+                if mode == "H+S+A+D":
+                    flags += ["--adaptive-top-k", "1", "--static-sim-type", "pearson",
+                              "--dynamic-sim-type", "pearson"]
+                with self.subTest(mode=mode), patch.object(sys, "argv", flags):
+                    train.main()
+                    out, = (folder / "output").glob(f"lagtcn_{mode}_seed43_*")
+                    config = json.loads((out / "config.json").read_text())
+                    self.assertTrue(out.name.endswith(config["run_id"]))
+                    rng = torch.get_rng_state()
+                    restored = load_checkpoint(out / "best_model.pt")
+                    self.assertTrue(torch.equal(rng, torch.get_rng_state()))
+                    self.assertFalse(restored.training)
+                    self.assertEqual(restored.node_names, data.node_names)
+                    self.assertEqual(restored.graph_config["graph_mode"], mode)
+                    self.assertEqual(restored.hier_level_ids.tolist(), [0, 1, 1])
+                    self.assertEqual(restored.hierarchy_level_encoding_version, "explicit_middle_levels_v1")
+                    if mode == "HG":
+                        np.testing.assert_array_equal(restored.hierarchy_source_adj,
+                                                      np.load(folder / "adj_HGNN.npy"))
+                    else:
+                        self.assertEqual(config["static_sim_type"], "pearson")
+                        self.assertEqual(restored.graph_config["adaptive_sim_type"], "cosine")
+                        self.assertEqual(restored.graph_config["dynamic_sim_type"], "pearson")
+                        expected = graphs.compute_similarity_numpy(data.training_target_values(), "pearson")
+                        np.testing.assert_array_equal(restored.similarity_source_adj,
+                                                      graphs.build_threshold_similarity_adj(expected, .5))
+                    pred = train._predict(restored, test, 8, torch.device("cpu"))
+                    with np.load(out / "base_predictions.npz") as archive:
+                        np.testing.assert_array_equal(pred, archive["predictions"])
+            bad = folder / "legacy.pt"
+            torch.save({"model_state_dict": {}}, bad)
+            with self.assertRaisesRegex(ValueError, "legacy"):
+                load_checkpoint(bad)
+
+    def test_reconciliation_write_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = Path(tmp) / "forecast.npz"
+            report = result.with_suffix(".json")
+            with self.assertRaises(ValueError):
+                rec._save_outputs(result, {}, {"invalid": float("nan")})
+            with patch.object(np, "savez_compressed", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    rec._save_outputs(result, {}, {})
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+            # Another run claims the NPZ after this run has staged its outputs.
+            result.write_bytes(b"previous")
+            with self.assertRaises(FileExistsError):
+                rec._save_outputs(result, {}, {})
+            self.assertFalse(report.exists())
+            self.assertEqual(result.read_bytes(), b"previous")
+            report.write_text("previous")
+            with self.assertRaises(FileExistsError):
+                rec._save_outputs(result, {}, {})
+            self.assertEqual(report.read_text(), "previous")
 
 
 if __name__ == "__main__":

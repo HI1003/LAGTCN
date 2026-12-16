@@ -8,6 +8,7 @@ decoder used by LAGTCN.
 from __future__ import annotations
 
 import math
+from pathlib import Path
 
 import torch
 import torch.nn as nn
@@ -22,11 +23,36 @@ from .graphs import (
 )
 
 
+CHECKPOINT_VERSION = 1
+
+
 def _choose_nhead(model_dim: int) -> int:
     for nhead in (8, 4, 2, 1):
         if model_dim % nhead == 0:
             return nhead
     return 1
+
+
+def validate_patches(input_steps: int, length: int, stride: int) -> None:
+    """Require exact coverage of the input, including the most recent hour."""
+    if not 1 <= length <= input_steps or stride <= 0:
+        raise ValueError("patch length must fit the input and patch stride must be positive")
+    if length < input_steps and stride > length:
+        raise ValueError("patch stride cannot leave gaps between patches")
+    if (input_steps - length) % stride:
+        raise ValueError("patch stride must divide input length minus patch length")
+
+
+def _advance_initialization_rng(input_dim: int, hidden_dim: int, output_dim: int, layers: int) -> None:
+    """Replay the shared base class's initialization order in the original runs.
+
+    The base class discarded these modules before constructing LAGTCN. Using the
+    same PyTorch initializers preserves the seed stream without registering any
+    additional parameters or changing the forward pass.
+    """
+    nn.Linear(hidden_dim, output_dim)
+    nn.Linear(input_dim, hidden_dim)
+    nn.GRU(hidden_dim, hidden_dim, num_layers=layers, batch_first=True)
 
 
 def _row_normalize(adjacency: torch.Tensor, epsilon: float = 1e-8) -> torch.Tensor:
@@ -69,11 +95,7 @@ class _ForecastTransformBase(nn.Module):
         self.use_log = True
         self.log_offset = 1.0
 
-        self.register_buffer(
-            "hier_level_ids",
-            torch.zeros(self.node_num, dtype=torch.long),
-            persistent=False,
-        )
+        self.register_buffer("hier_level_ids", torch.zeros(self.node_num, dtype=torch.long))
         self.graph_config: dict | None = None
         self.adaptive_emb: nn.Parameter | None = None
         self.use_adaptive = False
@@ -177,7 +199,7 @@ class _ForecastTransformBase(nn.Module):
                 f"graph_sparsity_policy must be {FINAL_GRAPH_SOURCE_POLICY!r}"
             )
         components = set(mode.split("+"))
-        self.graph_config = {
+        config = {
             "graph_mode": mode,
             "sim_type": str(graph_config.get("sim_type", "cosine")).lower(),
             "adaptive_sim_type": str(
@@ -190,15 +212,34 @@ class _ForecastTransformBase(nn.Module):
             "dynamic_threshold": graph_config.get("dynamic_threshold"),
             "static_threshold": graph_config.get("static_threshold"),
             "include_self_loops": bool(graph_config.get("include_self_loops", True)),
+            "adaptive_emb_dim": graph_config.get("adaptive_emb_dim", 16),
         }
+        for key in ("sim_type", "adaptive_sim_type", "dynamic_sim_type"):
+            if config[key] not in {"cosine", "pearson"}:
+                raise ValueError(f"{key} must be cosine or pearson")
+        for key in ("static_threshold", "dynamic_threshold"):
+            value = config[key]
+            if value is not None and not 0 <= value <= 1:
+                raise ValueError(f"{key} must lie in [0, 1]")
+        if "D" in components and config["dynamic_threshold"] is None:
+            raise ValueError("graph mode D requires dynamic_threshold")
+        if "A" in components:
+            top_k = config["adaptive_top_k"]
+            if type(top_k) is not int or not 0 <= top_k < self.node_num:
+                raise ValueError("adaptive_top_k must be an integer in [0, node_num)")
+            embedding_dim = config["adaptive_emb_dim"]
+            if type(embedding_dim) is not int or embedding_dim < 1:
+                raise ValueError("adaptive_emb_dim must be a positive integer")
+            if self.adaptive_emb is not None and self.adaptive_emb.shape[1] != embedding_dim:
+                raise ValueError("construct a new model to change adaptive_emb_dim")
+            if self.adaptive_emb is None:
+                device = next(self.parameters()).device
+                self.adaptive_emb = nn.Parameter(
+                    torch.randn(self.node_num, embedding_dim, device=device) * 0.01
+                )
+        self.graph_config = config
         self.use_adaptive = "A" in components
         self.use_dynamic = "D" in components
-        if self.use_adaptive and self.adaptive_emb is None:
-            embedding_dim = int(graph_config.get("adaptive_emb_dim", 16))
-            device = next(self.parameters()).device
-            self.adaptive_emb = nn.Parameter(
-                torch.randn(self.node_num, embedding_dim, device=device) * 0.01
-            )
 
     @staticmethod
     def _similarity(node_repr: torch.Tensor, similarity_type: str, use_abs: bool) -> torch.Tensor:
@@ -211,10 +252,10 @@ class _ForecastTransformBase(nn.Module):
             denominator = torch.sqrt(variance) @ torch.sqrt(variance).transpose(-1, -2)
             similarity = covariance / (denominator + 1e-8)
         elif similarity_type == "cosine":
-            normalized = node_repr / torch.norm(
-                node_repr, dim=-1, keepdim=True
-            ).clamp_min(1e-8)
-            similarity = normalized @ normalized.transpose(-1, -2)
+            norms = torch.norm(node_repr, dim=-1, keepdim=True)
+            norms = torch.where(norms == 0, node_repr.new_tensor(1e-8), norms)
+            normalized = node_repr / norms
+            similarity = (normalized @ normalized.transpose(-1, -2)).clamp(-1.0, 1.0)
         else:
             raise ValueError("similarity type must be 'cosine' or 'pearson'")
         if use_abs:
@@ -412,8 +453,11 @@ class LAGTCN(_ForecastTransformBase):
         )
         self.num_timesteps_in = int(num_timesteps_in)
         self.model_dim = max(64, int(hidden_dim))
-        self.patch_len = max(1, min(int(patch_len), self.num_timesteps_in))
-        self.patch_stride = max(1, int(patch_stride))
+        self.patch_len = int(patch_len)
+        self.patch_stride = int(patch_stride)
+        validate_patches(self.num_timesteps_in, self.patch_len, self.patch_stride)
+        if self.num_layers < 1:
+            raise ValueError("num_layers must be positive")
         self.use_level_awareness = bool(use_level_awareness)
         self.use_coevolution = bool(use_coevolution)
         self.learn_source_fusion = bool(learn_source_fusion)
@@ -436,10 +480,8 @@ class LAGTCN(_ForecastTransformBase):
         if self.decoder_mode == "seasonal_residual" and self.num_timesteps_in < self.seasonal_lag:
             raise ValueError("seasonal_residual requires input_steps >= seasonal_lag")
 
-        patch_count = 1 + max(
-            0,
-            (self.num_timesteps_in - self.patch_len) // self.patch_stride,
-        )
+        _advance_initialization_rng(self.input_dim, self.hidden_dim, self.output_dim, self.num_layers)
+        patch_count = 1 + (self.num_timesteps_in - self.patch_len) // self.patch_stride
         self.patch_proj = nn.Linear(self.patch_len, self.model_dim)
         self.pos_embedding = nn.Parameter(
             torch.zeros(1, 1, patch_count, self.model_dim)
@@ -460,7 +502,7 @@ class LAGTCN(_ForecastTransformBase):
                 uniform_source_fusion=not self.learn_source_fusion,
                 sequential_no_coevolution=not self.use_coevolution,
             )
-            for _ in range(max(1, self.num_layers))
+            for _ in range(self.num_layers)
         )
         self.forecast_head = nn.Sequential(
             nn.LayerNorm(self.model_dim),
@@ -476,25 +518,22 @@ class LAGTCN(_ForecastTransformBase):
 
         self.hierarchy_source_adj: torch.Tensor | None = None
         self.similarity_source_adj: torch.Tensor | None = None
-        self._configured_sources: tuple[str, ...] | None = None
 
     def set_graph_config(self, graph_config: dict) -> None:
-        super().set_graph_config(graph_config)
-        active_sources = graph_sources(self.graph_config["graph_mode"])
-        if self._configured_sources is not None and self._configured_sources != active_sources:
+        mode = normalize_graph_mode(graph_config.get("graph_mode", "H"))
+        if self.graph_config is not None and mode != self.graph_config["graph_mode"]:
             raise RuntimeError("construct a new model to change active graph sources")
+        active_sources = graph_sources(mode)
+        super().set_graph_config(graph_config)
         for block in self.blocks:
             if block.uniform_source_fusion or len(active_sources) <= 1:
                 block.source_logits.requires_grad_(False)
-        self._configured_sources = active_sources
 
     def set_static_graph_sources(self, hierarchy_adj=None, similarity_adj=None) -> None:
-        self.hierarchy_source_adj = self._validate_static_source(
-            hierarchy_adj, "hierarchy"
-        )
-        self.similarity_source_adj = self._validate_static_source(
-            similarity_adj, "similarity"
-        )
+        hierarchy = self._validate_static_source(hierarchy_adj, "hierarchy")
+        similarity = self._validate_static_source(similarity_adj, "similarity")
+        self.hierarchy_source_adj = hierarchy
+        self.similarity_source_adj = similarity
 
     def _validate_static_source(self, adjacency, name: str) -> torch.Tensor | None:
         if adjacency is None:
@@ -554,7 +593,9 @@ class LAGTCN(_ForecastTransformBase):
         )
 
     def _graph_parts(self, features: torch.Tensor) -> list[tuple[str, torch.Tensor]]:
-        mode = "H" if self.graph_config is None else self.graph_config["graph_mode"]
+        if self.graph_config is None:
+            raise RuntimeError("call set_graph_config before forecasting")
+        mode = self.graph_config["graph_mode"]
         parts: list[tuple[str, torch.Tensor]] = []
         for source in graph_sources(mode):
             if source == "identity":
@@ -675,3 +716,28 @@ class LAGTCN(_ForecastTransformBase):
 
     def forward(self, features: torch.Tensor) -> torch.Tensor:
         return self.prediction_from_normalized(self.forward_normalized(features))
+
+
+def load_checkpoint(path: str | Path, device: str | torch.device = "cpu") -> LAGTCN:
+    """Restore a training checkpoint for inference on normalized, ordered inputs."""
+    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    if (checkpoint.get("checkpoint_version") != CHECKPOINT_VERSION
+            or checkpoint.get("architecture_version") != LAGTCN.architecture_version):
+        raise ValueError("unsupported or legacy checkpoint: model and hierarchy metadata required")
+    if not checkpoint.get("normalization") or not checkpoint.get("graph_config"):
+        raise ValueError("checkpoint lacks normalization or graph configuration")
+    # Initialization and adaptive embeddings draw random numbers before the
+    # saved weights replace them. Keep the caller's training stream unchanged.
+    with torch.random.fork_rng(devices=[]), torch.device("cpu"):
+        model = LAGTCN(**checkpoint["model_kwargs"])
+        model.set_norm_params(checkpoint["normalization"])
+        model.set_graph_config(checkpoint["graph_config"])
+    sources = graph_sources(model.graph_config["graph_mode"])
+    for source in ("hierarchy", "similarity"):
+        if source in sources and checkpoint.get(f"{source}_adj") is None:
+            raise ValueError(f"checkpoint lacks the {source} adjacency")
+    model.set_static_graph_sources(checkpoint["hierarchy_adj"], checkpoint["similarity_adj"])
+    model.load_state_dict(checkpoint["model_state_dict"], strict=True)
+    model.hierarchy_level_encoding_version = checkpoint["hierarchy_level_encoding_version"]
+    model.node_names = checkpoint["node_names"]
+    return model.to(device).eval()

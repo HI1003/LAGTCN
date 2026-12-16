@@ -27,9 +27,7 @@ from .graphs import (
 )
 from .metrics import score_forecast, seasonal_scale
 from .settings import SETTINGS
-from .model import LAGTCN
-
-MAX_GRAD_NORM = 5.0
+from .model import CHECKPOINT_VERSION, LAGTCN, validate_patches
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -52,7 +50,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--dropout", type=float, default=0.1)
 
     parser.add_argument("--graph-mode", default="H")
-    parser.add_argument("--sim-type", choices=("cosine", "pearson"), default="cosine")
+    similarities = ("cosine", "pearson")
+    parser.add_argument("--sim-type", choices=similarities, default="cosine",
+                        help="Default similarity for S, A and D")
+    for name, source in (("static", "S"), ("adaptive", "A"), ("dynamic", "D")):
+        parser.add_argument(f"--{name}-sim-type", choices=similarities,
+                            help=f"Override --sim-type for {source} only")
     parser.add_argument("--static-threshold", type=float, default=None)
     parser.add_argument("--adaptive-top-k", type=int, default=None)
     parser.add_argument("--dynamic-threshold", type=float, default=None)
@@ -97,6 +100,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     except ValueError as exc:
         parser.error(str(exc))
     sources = graph_sources(args.graph_mode)
+    for source, field in (("similarity", "static_sim_type"), ("adaptive", "adaptive_sim_type"),
+                          ("dynamic", "dynamic_sim_type")):
+        if source in sources:
+            setattr(args, field, getattr(args, field) or args.sim_type)
+        elif getattr(args, field) is not None:
+            parser.error(f"--{field.replace('_', '-')} does not apply to {args.graph_mode}")
     for source, field in (("similarity", "static_threshold"), ("adaptive", "adaptive_top_k"),
                           ("dynamic", "dynamic_threshold")):
         if source in sources:
@@ -110,8 +119,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("unit scaling requires --residual-scale-init 1")
     if not np.isfinite(args.learning_rate) or args.learning_rate <= 0:
         parser.error("--learning-rate must be finite and positive")
-    if args.hidden_dim < 64 or args.patch_len > args.num_timesteps_in:
-        parser.error("hidden width must be >=64 and patch length cannot exceed input length")
+    if args.hidden_dim < 64:
+        parser.error("hidden width must be >=64")
+    try:
+        validate_patches(args.num_timesteps_in, args.patch_len, args.patch_stride)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     for name in (
         "num_timesteps_in",
@@ -206,6 +219,7 @@ def _train(
     args: argparse.Namespace,
     output_dir: Path,
     device: torch.device,
+    checkpoint_metadata: dict,
 ) -> dict:
     optimizer = torch.optim.Adam(
         (parameter for parameter in model.parameters() if parameter.requires_grad),
@@ -239,7 +253,6 @@ def _train(
                 batch_index % args.gradient_accumulation_steps == 0
                 or batch_index == len(train_loader)
             ):
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=MAX_GRAD_NORM)
                 optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
             running_loss += float(loss.item()) * features.shape[0]
@@ -270,6 +283,7 @@ def _train(
             stale_epochs = 0
             torch.save(
                 {
+                    **checkpoint_metadata,
                     "epoch": epoch,
                     "validation_loss": validation_loss,
                     "model_state_dict": model.state_dict(),
@@ -282,7 +296,7 @@ def _train(
                 logging.info("early stopping after epoch %d", epoch)
                 break
 
-    checkpoint = torch.load(checkpoint_path, map_location=device)
+    checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
     model.load_state_dict(checkpoint["model_state_dict"])
     history.update(
         {
@@ -318,6 +332,12 @@ def _save_prediction_archive(path, predictions, truth, windows, data, scale, lev
         seasonal_scale=scale, level_ids=levels, run_id=run_id, split=split,
         data_version_id=data.norm_params.get("data_version_id", "unspecified"), **audit,
     )
+
+
+def _numpy_to_builtin(value):
+    if isinstance(value, (np.generic, np.ndarray)):
+        return value.tolist()
+    raise TypeError(f"unsupported normalization metadata: {type(value).__name__}")
 
 
 def _json_dump(payload: dict, path: Path) -> None:
@@ -360,7 +380,7 @@ def main() -> None:
     if "similarity" in active_sources:
         similarity = compute_similarity_numpy(
             data.training_target_values(),
-            similarity_type=args.sim_type,
+            similarity_type=args.static_sim_type,
             use_abs=True,
         )
         similarity_adjacency = build_threshold_similarity_adj(
@@ -369,7 +389,7 @@ def main() -> None:
             include_self_loops=True,
         )
 
-    model = LAGTCN(
+    model_kwargs = dict(
         node_num=data.num_nodes,
         input_dim=data.input_dim,
         hidden_dim=args.hidden_dim,
@@ -389,13 +409,21 @@ def main() -> None:
         residual_scale_mode=args.residual_scale_mode,
         residual_scale_init=args.residual_scale_init,
         seasonal_lag=args.seasonal_lag,
-    ).to(device)
-    model.set_norm_params(data.norm_params)
+    )
+    # Convert even nested legacy NumPy values to the same plain types for
+    # config.json and torch.load(weights_only=True) before training begins.
+    normalization = json.loads(json.dumps(
+        data.norm_params, default=_numpy_to_builtin, allow_nan=False
+    ))
+    model = LAGTCN(**model_kwargs).to(device)
+    model.set_norm_params(normalization)
     model.set_graph_config(
         {
             "graph_mode": graph_mode,
             "graph_sparsity_policy": FINAL_GRAPH_SOURCE_POLICY,
-            "sim_type": args.sim_type,
+            "sim_type": args.static_sim_type or args.sim_type,
+            "adaptive_sim_type": args.adaptive_sim_type or args.sim_type,
+            "dynamic_sim_type": args.dynamic_sim_type or args.sim_type,
             "static_threshold": args.static_threshold,
             "adaptive_top_k": args.adaptive_top_k,
             "dynamic_threshold": args.dynamic_threshold,
@@ -412,17 +440,18 @@ def main() -> None:
         bottom_start_idx=data.bottom_start_idx,
     )
 
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    output_dir = args.output_dir or dataset_dir / "output" / f"lagtcn_{graph_mode}_{timestamp}"
-    output_dir.mkdir(parents=True, exist_ok=False)
     run_id = uuid.uuid4().hex
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    run_name = f"lagtcn_{graph_mode}_seed{args.seed}_{timestamp}_{run_id}"
+    output_dir = args.output_dir or dataset_dir / "output" / run_name
+    output_dir.mkdir(parents=True, exist_ok=False)
     levels = model.hier_level_ids.detach().cpu().numpy()
     config = {
         "run_id": run_id,
         "data_root": str(args.data_root),
         "build_id": data.build_id,
-        "data_version_id": data.norm_params.get("data_version_id", "unspecified"),
-        "normalization": data.norm_params,
+        "data_version_id": normalization.get("data_version_id", "unspecified"),
+        "normalization": normalization,
         "seasonal_scale": scale.tolist(),
         "deterministic": args.deterministic,
         "validation_only": args.validation_only,
@@ -445,6 +474,9 @@ def main() -> None:
         "active_graph_sources": list(active_sources),
         "graph_sparsity_policy": FINAL_GRAPH_SOURCE_POLICY,
         "sim_type": args.sim_type,
+        "static_sim_type": args.static_sim_type,
+        "adaptive_sim_type": args.adaptive_sim_type,
+        "dynamic_sim_type": args.dynamic_sim_type,
         "static_threshold": args.static_threshold,
         "adaptive_top_k": args.adaptive_top_k,
         "dynamic_threshold": args.dynamic_threshold,
@@ -457,7 +489,7 @@ def main() -> None:
         "learn_source_fusion": not args.uniform_source_fusion,
         "batch_size": args.batch_size,
         "gradient_accumulation_steps": args.gradient_accumulation_steps,
-        "max_grad_norm": MAX_GRAD_NORM,
+        "max_grad_norm": None,
         "effective_batch_size": args.batch_size * args.gradient_accumulation_steps,
         "epochs": args.epochs,
         "patience": args.patience,
@@ -477,6 +509,18 @@ def main() -> None:
         args,
         output_dir,
         device,
+        checkpoint_metadata={
+            "checkpoint_version": CHECKPOINT_VERSION,
+            "architecture_version": model.architecture_version,
+            "hierarchy_level_encoding_version": model.hierarchy_level_encoding_version,
+            "run_id": run_id,
+            "node_names": data.node_names,
+            "model_kwargs": model_kwargs,
+            "normalization": normalization,
+            "graph_config": model.graph_config,
+            "hierarchy_adj": model.hierarchy_source_adj if "hierarchy" in active_sources else None,
+            "similarity_adj": model.similarity_source_adj,
+        },
     )
     _json_dump(training, output_dir / "training.json")
 

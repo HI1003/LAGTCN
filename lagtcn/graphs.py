@@ -173,10 +173,11 @@ def compute_similarity_numpy(
         similarity = np.corrcoef(values.T)
     elif similarity_type == "cosine":
         node_values = values.T
-        normalized = node_values / np.maximum(
-            np.linalg.norm(node_values, axis=1, keepdims=True), 1e-8
-        )
-        similarity = normalized @ normalized.T
+        norms = np.linalg.norm(node_values, axis=1, keepdims=True)
+        norms = np.where(norms == 0, 1e-8, norms)
+        # Match the training implementation's float32 matrix multiplication.
+        similarity = (node_values / norms) @ (node_values / norms).T
+        similarity = np.clip(similarity, -1.0, 1.0)
     else:
         raise ValueError("similarity_type must be 'cosine' or 'pearson'")
     if use_abs:

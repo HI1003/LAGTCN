@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Environments and editors
+.env
+.env.*
+.venv/
+venv/
+.idea/
+.vscode/
+*.swp
+
+# Runtime datasets and generated artifacts
+Data/
+logs/
+checkpoints/
+results/raw_manifests/
+*.ckpt
+*.pt
+*.pth
+*.npy
+*.npz
+*.xls
+*.xlsx
+
+# Keep preprocessing notebooks even though generated arrays are ignored.
+!data_preparation/**/
+!data_preparation/**/*.ipynb
+
+# OS
+.DS_Store
+Thumbs.db

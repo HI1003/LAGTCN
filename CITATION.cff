@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite the accompanying paper."
+title: "Hierarchical Electricity Load Forecasting: Multi-Graph Sources"
+type: software
+version: 0.2.0
+date-released: 2026-09-01
+repository-code: "https://github.com/HI1003/LAGTCN"
+license: MIT
+authors:
+  - family-names: Hu
+    given-names: Guoping
+  - family-names: Giurcaneanu
+    given-names: Ciprian Doru
+  - family-names: Yu
+    given-names: Yunjun
+  - family-names: Chang
+    given-names: Qian
+  - family-names: Gong
+    given-names: Hai
+  - family-names: Chen
+    given-names: Fulong
+  - family-names: Zhan
+    given-names: Xiang

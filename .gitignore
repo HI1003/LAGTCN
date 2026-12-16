@@ -29,6 +29,19 @@ checkpoints/
 *.npz
 *.xls
 *.xlsx
+*.zip
+*_hourly.csv
+NH_huorly.csv
+Load_GEFCom2012.csv
+Load_history.csv
+Load_solution.csv
+GEFCom2017QualifyingMatchDemand.csv
+load_final_filled.csv
+hierarchy_info.json
+normalization_params.json
+data_provenance.json
+imputation_lineage.json
+.prepare-*/
 
 # Keep only the download and preparation instructions in the two local data folders.
 !/data_preparation/*/raw/

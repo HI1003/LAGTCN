@@ -2,7 +2,8 @@
 
 Use Python 3.10 and the [project environment](../README.md). Choose a dataset,
 open its download instructions and save the original ZIP in its `raw/` directory.
-Run commands from the repository root. The builder reads the archives directly.
+Run commands from the repository root. The builder and notebooks require a source
+checkout. The `prepare` extra installs the Excel readers used by these scripts.
 
 | Dataset | Dates (inclusive) | Hours | Nodes by level | Test origins | Download | Local build |
 | --- | --- | ---: | --- | ---: | --- | --- |
@@ -30,9 +31,14 @@ python -m data_preparation.prepare --dataset GEFCom2017FinalMatch_4level
 ```
 
 The two 2017 commands can share one download. Add `--raw path/to/Data.zip` to
-both commands to read the same file from another location. For a separate,
-self-contained build, pass `--output other_root/<dataset>` and train with
-`--data-root other_root`. Existing outputs are preserved.
+both commands to read the same file from another location. In `raw/`, the named
+ZIP takes precedence over alternative files. The builder prints the selected
+reader and filenames. Pass `--raw` to select a particular archive, completed
+daily CSV, directory of regional CSVs or final workbook.
+
+Keep separate builds outside the checkout. Pass `--output ../builds/<dataset>`
+with the exact dataset directory name, then train with `--data-root ../builds`.
+Existing builds are preserved. Keep raw and processed files local.
 
 ## Dataset details
 
@@ -57,7 +63,8 @@ SEMASS and WCMASS. The historical spelling `NH_huorly.csv` is supported. Supply
 one NH file. Use columns `Date`, `Hour` (1–24) and `DEMAND`, with one row for
 every hour in the date range above. The original workbooks label the load
 column `RT_Demand` from 2016. The regional exports round it to two decimal
-places with ties rounded up. The ZIP reader applies the same rule.
+places with ties rounded up. The ZIP reader checks that the source values have
+at most three decimal places before applying the same rule.
 
 ## Outputs and checks
 
@@ -66,20 +73,27 @@ paths before reading the loads. Rows follow hierarchy levels from the root down.
 Columns follow the bottom-node order of `hierarchy.csv`. The last rows form an
 identity matrix. The three shapes are 21 × 20, 15 × 8 and 158 × 141.
 
-Each `processed/` directory receives six files.
+A new build writes nine files in `processed/`.
 
 | File | Use |
 | --- | --- |
 | Timestamped load CSV | All nodes in original units, used for scoring |
 | `node_values.npy` | Model inputs shaped (hours, nodes, 1) |
-| `normalization_params.npy` | Global mean and population standard deviation of log(1 + load) fitted on the first 80% of hours |
+| `normalization_params.json` | Global mean and population standard deviation of log(1 + load) fitted on the first 80% of hours |
 | `hierarchy_info.json` | Node order, levels and bottom indices |
 | `adj_hierarchy.npy` | Parent–child graph H |
 | `adj_HGNN.npy` | Enhanced graph HG |
+| `observed_mask.npy` | Boolean flags by hour and node in CSV order |
+| `imputation_lineage.json` | Bottom cells affected, split, method and donor times |
+| `data_provenance.json` | Input type, filenames, SHA-256 hashes and build ID |
 
 The training loader reads the matching `processed/` directory automatically.
 To rebuild only the two graphs, run `python -m lagtcn.graphs data_preparation/<dataset>`.
-The command replaces both adjacency files.
+The command replaces both adjacency files. For an audited build, the regenerated
+files must match the saved hashes. New builds use JSON normalization parameters.
+To load your own trusted legacy `normalization_params.npy`, explicitly pass
+`--trust-legacy-params` to training or `trust_legacy_params=True` to the loader.
+Loading pickled parameters can execute code. Legacy builds lack repair coverage.
 
 For Jupyter, register the activated Python environment, select **Python (LAGTCN)**
 and run the corresponding notebook once. The notebook and CLI perform the same build.
@@ -88,5 +102,39 @@ and run the corresponding notebook once. The notebook and CLI perform the same b
 python -m pip install ipykernel
 python -m ipykernel install --user --name lagtcn --display-name "Python (LAGTCN)"
 ```
+
+## Repair records and scores
+
+A false flag in `observed_mask.npy` marks a repaired bottom cell or any aggregate
+that contains it. A true flag means the builder knows of no repair in the supplied
+inputs. It cannot detect undocumented changes made upstream. The lineage file
+uses zero-based hour positions and bottom-column indices. Each record includes a
+timestamp, node name, split, method and the positions and times of contributing
+observations. For a completed 2012 CSV, the known gap is marked
+`external_completion_unknown` with empty donor lists.
+
+| Competition ZIP | Bottom cells marked | Affected hours by target split |
+| --- | ---: | --- |
+| GEFCom2012 | 360 | 18 test hours |
+| GEFCom2017 qualifying | 0 | None |
+| GEFCom2017 final | 987 | 6 training hours and 1 validation hour |
+
+Training, validation, reconciliation and scoring retain all prepared values.
+For GEFCom2012 the 18 hours affect 378 distinct hour–node pairs including the
+root. With 24 leads and stride 1, these pairs occur in 9,072 of 1,984,248 test
+targets across 41 of 3,937 origins. Each occurrence counts separately.
+
+For new builds, `metrics.json` and reconciliation diagnostics include
+`target_coverage`. It counts `flagged_cells` out of `total_cells` across origins,
+nodes and leads, and `flagged_origins` out of `total_origins` with at least one
+flagged target. It does not count repairs confined to the input window.
+Each prediction archive carries its aligned `observed_mask` and the `build_id`
+also stored in `config.json` and each split of `metrics.json`.
+
+The build ID is a SHA-256 digest of the manifest fields, including the reader,
+source file hashes, hierarchy, summing matrix and generated file hashes. The
+loader checks the prepared files and both structure files without needing the
+raw inputs. Changing a source ZIP or using alternative inputs can change the ID
+even when model inputs match. MinT-SHR checks that both archives use the same build.
 
 [Training and reconciliation](../README.md) · [中文说明](../README_zh-CN.md)

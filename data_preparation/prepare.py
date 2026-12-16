@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 import argparse
-import json
 import shutil
+import time
 from contextlib import ExitStack
 from io import BytesIO
 from pathlib import Path
@@ -16,6 +16,7 @@ import pandas as pd
 from lagtcn.graphs import (
     hierarchy_levels, load_hierarchy_paths, summing_matrix, write_structural_graphs,
 )
+from lagtcn.provenance import sha256, write_json, write_provenance
 from lagtcn.settings import FINAL, LOAD_2012, QUALIFYING, SETTINGS
 from .GEFCom2017FinalMatch_4level.causal_data import VERSION as CAUSAL_VERSION
 from .GEFCom2017FinalMatch_4level.prepare_causal261017 import load_final
@@ -45,29 +46,41 @@ def _zone_days(file, bottom, hours):
     return selected.set_index(keys, verify_integrity=True)[hours].astype(np.float64)
 
 
-def _competition_days(source, bottom, hours):
+def _competition_days(source, bottom, hours, repaired=None):
     """Join the published 2012 history and solution, then fill the known 18-hour gap."""
     with ZipFile(source) as archive:
         with archive.open("GEFCOM2012_Data/Load/Load_history.csv") as f:
             history = _zone_days(f, bottom, hours)
         with archive.open("GEFCOM2012_Data/Load/Load_solution.csv") as f:
             solution = _zone_days(f, bottom, hours)
+    if len(solution.index.difference(history.index)):
+        raise ValueError("solution contains zone-days outside the history")
+    aligned = history.reindex(solution.index)
+    overlap = aligned.notna() & solution.notna()
+    if (overlap & (aligned != solution)).to_numpy().any():
+        raise ValueError("conflicting loads in history and solution")
     table = history.fillna(solution)
     # The released solution omits h7..h24 on June 30. Do not fill other gaps.
     for zone in bottom:
         target = (zone, 2008, 6, 30)
         if table.loc[target, hours[6:]].isna().all():
+            if repaired is not None:
+                repaired.add(zone)
             donors = [(zone, year, 6, 30) for year in range(2004, 2008)]
             table.loc[target, hours[6:]] = table.loc[donors, hours[6:]].mean(skipna=False)
     return table
 
 
-def load_zones(source, bottom, index):
+def load_zones(source, bottom, index, *, lineage=None):
     hours = [f"h{i}" for i in range(1, 25)]
-    if source.suffix.lower() == ".zip":
-        frame = _competition_days(source, bottom, hours)
+    archive = source.suffix.lower() == ".zip"
+    repaired = set()
+    if archive:
+        frame = _competition_days(source, bottom, hours, repaired)
     else:
         frame = _zone_days(source, bottom, hours)
+        # The published gap is known, but a completed table cannot establish its donors.
+        repaired.update(bottom)
     frame = frame.reset_index()
     day = pd.to_datetime(frame[["year", "month", "day"]])
     fields = frame[hours].to_numpy(dtype=np.float64)
@@ -77,6 +90,20 @@ def load_zones(source, bottom, index):
     hourly = long.pivot(index="time", columns="zone", values="load").sort_index()
     hourly = hourly.reindex(columns=bottom)
     check_hourly(hourly, index, source)
+    if lineage is not None:
+        for col, node in enumerate(bottom):
+            if node not in repaired:
+                continue
+            for stamp in pd.date_range("2008-06-30 06:00", periods=18, freq="h"):
+                donors = [stamp.replace(year=y) for y in range(2004, 2008)] if archive else []
+                lineage.append({
+                    "node": node, "node_index": col, "timestamp": str(stamp),
+                    "position": int(index.get_loc(stamp)),
+                    "method": "observed_previous_years_calendar_mean" if archive
+                              else "external_completion_unknown",
+                    "donor_positions": [int(index.get_loc(t)) for t in donors],
+                    "donor_timestamps": [str(t) for t in donors],
+                })
     return hourly
 
 
@@ -103,7 +130,10 @@ def _annual_demand(archive, bottom, index):
                 frame.columns = ["Date", "Hour", "DEMAND"]
                 if year >= 2016:
                     # The regional exports rounded nonnegative thousandths to two decimal places, half up.
-                    milli = np.rint(frame["DEMAND"].to_numpy(dtype=float) * 1000)
+                    scaled = frame["DEMAND"].to_numpy(dtype=float) * 1000
+                    milli = np.rint(scaled)
+                    if (scaled < 0).any() or not np.allclose(scaled, milli, rtol=0, atol=1e-6):
+                        raise ValueError(f"expected nonnegative thousandths in {member} / {sheet}")
                     frame["DEMAND"] = np.floor((milli + 5) / 10) / 100
                 loads[node].append(frame)
     return pd.DataFrame({
@@ -123,11 +153,8 @@ def _regional_series(frame, index, node):
     return demand
 
 
-def load_qualifying(source, bottom, index):
-    if source.is_file() and source.suffix.lower() == ".zip":
-        with _match_zip(source, "Qualifying") as archive:
-            return _annual_demand(archive, bottom, index)
-    loads = {}
+def _regional_files(source, bottom):
+    files = {}
     for node in bottom:
         paths = [source / f"{node}_hourly.csv"]
         if node == "NH":
@@ -135,9 +162,46 @@ def load_qualifying(source, bottom, index):
         found = [p for p in paths if p.is_file()]
         if len(found) != 1:
             raise ValueError(f"provide exactly one file for {node}: {paths}")
-        frame = pd.read_csv(found[0], usecols=["Date", "Hour", "DEMAND"], low_memory=False)
+        files[node] = found[0]
+    return files
+
+
+def load_qualifying(source, bottom, index, *, files=None):
+    if source.is_file() and source.suffix.lower() == ".zip":
+        with _match_zip(source, "Qualifying") as archive:
+            return _annual_demand(archive, bottom, index)
+    loads = {}
+    for node, path in (files or _regional_files(source, bottom)).items():
+        frame = pd.read_csv(path, usecols=["Date", "Hour", "DEMAND"], low_memory=False)
         loads[node] = _regional_series(frame, index, node)
     return pd.DataFrame(loads, index=index)
+
+
+def _read_inputs(dataset, source, bottom, index):
+    regional = None
+    if source.suffix.lower() == ".zip" and not source.is_dir():
+        reader = "competition_zip"
+    elif dataset == QUALIFYING:
+        regional = _regional_files(source, bottom)
+        reader = "regional_csv"
+    else:
+        reader = "completed_daily_csv" if dataset == LOAD_2012 else "final_workbook"
+    files = list(regional.values()) if regional else [source]
+    inputs = {p.name: sha256(p) for p in files}
+    print(f"{dataset} using {reader}: {', '.join(inputs)}", flush=True)
+    lineage = []
+    if dataset == LOAD_2012:
+        frame = load_zones(source, bottom, index, lineage=lineage)
+    elif dataset == QUALIFYING:
+        frame = load_qualifying(source, bottom, index, files=regional)
+    elif reader == "competition_zip":
+        with _match_zip(source, "Final") as archive:
+            frame = load_final(BytesIO(archive.read("load.xlsx")), bottom, index, lineage=lineage)
+    else:
+        frame = load_final(source, bottom, index, lineage=lineage)
+    if any(sha256(p) != inputs[p.name] for p in files):
+        raise ValueError("source changed during preparation")
+    return frame, inputs, reader, lineage
 
 
 def normalize_train_only(values):
@@ -151,6 +215,20 @@ def normalize_train_only(values):
                   method="zscore", mean=mean, std=std, train_ratio=0.8, train_T=end,
                   total_T=len(values))
     return ((logged - mean) / std).astype(np.float32)[..., None], params
+
+
+def _publish_new_build(stage: Path, destination: Path):
+    """Retry brief Windows access or sharing errors when publishing a fresh directory."""
+    for attempt in range(4):
+        if destination.exists():
+            raise FileExistsError(destination)
+        try:
+            stage.rename(destination)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32) or attempt == 3:
+                raise
+            time.sleep(0.1 * 2**attempt)
 
 
 def prepare_dataset(dataset: str, source: Path | None = None, *, output: Path | None = None) -> Path:
@@ -168,6 +246,8 @@ def prepare_dataset(dataset: str, source: Path | None = None, *, output: Path | 
         or any(p.name != "README.md" for p in destination.iterdir())
     ):
         raise FileExistsError(f"{destination} contains an existing build. Choose a fresh --output.")
+    if not local and destination.name != dataset:
+        raise ValueError(f"--output must end in the dataset directory name {dataset}")
     hierarchy = folder / "hierarchy.csv"
     matrix_file = folder / "sum_matrix.csv"
     paths, nodes = load_hierarchy_paths(hierarchy)
@@ -179,12 +259,7 @@ def prepare_dataset(dataset: str, source: Path | None = None, *, output: Path | 
         raise ValueError(f"unexpected hierarchy for {dataset}")
     bottom = levels[-1]
     index = pd.date_range(spec.first_day, periods=spec.hours, freq="h")
-    reader = {LOAD_2012: load_zones, QUALIFYING: load_qualifying, FINAL: load_final}[dataset]
-    if dataset == FINAL and source.suffix.lower() == ".zip":
-        with _match_zip(source, "Final") as archive:
-            frame = load_final(BytesIO(archive.read("load.xlsx")), bottom, index)
-    else:
-        frame = reader(source, bottom, index)
+    frame, inputs, reader, lineage = _read_inputs(dataset, source, bottom, index)
     check_hourly(frame, index, dataset)
     values = frame[bottom].to_numpy(dtype=np.float64) @ matrix.T
     # Preserve the aggregation order and column layout used to fit the models.
@@ -213,15 +288,15 @@ def prepare_dataset(dataset: str, source: Path | None = None, *, output: Path | 
         stage = Path(tmp) / dataset
         stage.mkdir()
         shutil.copyfile(hierarchy, stage / "hierarchy.csv")
-        (stage / "hierarchy_info.json").write_text(json.dumps(metadata, indent=2) + "\n",
-                                                   encoding="utf-8")
+        write_json(stage / "hierarchy_info.json", metadata)
         shutil.copyfile(matrix_file, stage / "sum_matrix.csv")
         pd.DataFrame(values, index=index, columns=nodes).to_csv(
             stage / spec.csv_name, index_label="timestamp"
         )
         np.save(stage / "node_values.npy", normalized)
-        np.save(stage / "normalization_params.npy", params)
+        write_json(stage / "normalization_params.json", {**params, "audit_version": 1})
         write_structural_graphs(stage)
+        write_provenance(stage, spec, inputs, reader, lineage, matrix)
         if local:
             # Keep the published README and the single pair of structure files.
             destination.mkdir(exist_ok=True)
@@ -235,7 +310,7 @@ def prepare_dataset(dataset: str, source: Path | None = None, *, output: Path | 
                         shutil.copyfileobj(src, dest)
                 rollback.pop_all()
         else:
-            stage.rename(destination)
+            _publish_new_build(stage, destination)
     return destination
 
 

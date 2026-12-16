@@ -14,7 +14,8 @@ else:
     from causal_data import causal_fill
 
 
-def load_final(workbook: Path | BytesIO, bottom: list[str], index: pd.DatetimeIndex) -> pd.DataFrame:
+def load_final(workbook: Path | BytesIO, bottom: list[str], index: pd.DatetimeIndex,
+               *, lineage: list | None = None) -> pd.DataFrame:
     """Take h1 as midnight and preserve the retained meters in mapping order."""
     from openpyxl import load_workbook
 
@@ -50,7 +51,11 @@ def load_final(workbook: Path | BytesIO, bottom: list[str], index: pd.DatetimeIn
     if (missing.sum() != 987 or missing.all(axis=1).sum() != 7
             or missing[int(0.9 * len(index)):].any()):
         raise ValueError("expected seven missing hours across all retained meters before test")
-    filled, _, _ = causal_fill(pd.DataFrame(raw, index=index, columns=bottom))
+    filled, observed, records = causal_fill(pd.DataFrame(raw, index=index, columns=bottom))
+    if not np.array_equal(observed, ~missing) or len(records) != missing.sum():
+        raise ValueError("repair history disagrees with original missing cells")
+    if lineage is not None:
+        lineage.extend({k: v for k, v in cell.items() if k != "value"} for cell in records)
     return filled
 
 

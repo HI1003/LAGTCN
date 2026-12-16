@@ -36,6 +36,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Train the LAGTCN model")
     parser.add_argument("--data-root", type=Path, help="Parent of the dataset directory")
     parser.add_argument("--dataset", choices=SETTINGS, default="GEFCom2012_2level")
+    parser.add_argument("--trust-legacy-params", action="store_true",
+                        help="Allow pickle only for trusted legacy normalization_params.npy")
     parser.add_argument("--value-file", default="node_values.npy")
     parser.add_argument("--raw-csv-file", default=None)
     parser.add_argument("--output-dir", type=Path, default=None)
@@ -307,13 +309,14 @@ def _predict(
 
 
 def _save_prediction_archive(path, predictions, truth, windows, data, scale, levels,
-                             run_id, split):
+                             run_id, split, mask):
+    audit = {} if mask is None else {"observed_mask": mask, "build_id": data.build_id}
     np.savez_compressed(
         path, predictions=predictions, true_values=truth,
         target_timestamps=np.asarray(windows.target_timestamps, dtype="datetime64[s]"),
         node_names=np.asarray(data.node_names), sum_matrix=data.sum_matrix,
         seasonal_scale=scale, level_ids=levels, run_id=run_id, split=split,
-        data_version_id=data.norm_params.get("data_version_id", "unspecified"),
+        data_version_id=data.norm_params.get("data_version_id", "unspecified"), **audit,
     )
 
 
@@ -342,6 +345,7 @@ def main() -> None:
         value_file=args.value_file,
         adjacency_file=adjacency_file,
         raw_csv_file=args.raw_csv_file,
+        trust_legacy_params=args.trust_legacy_params,
     )
     train_data, validation_data, test_data, split_info = data.make_splits(
         args.num_timesteps_in,
@@ -416,6 +420,7 @@ def main() -> None:
     config = {
         "run_id": run_id,
         "data_root": str(args.data_root),
+        "build_id": data.build_id,
         "data_version_id": data.norm_params.get("data_version_id", "unspecified"),
         "normalization": data.norm_params,
         "seasonal_scale": scale.tolist(),
@@ -482,9 +487,13 @@ def main() -> None:
     for split, windows, filename in splits:
         predictions = _predict(model, windows, args.batch_size, device)
         truth = data.original_targets(windows)
-        metrics[split] = score_forecast(truth, predictions, data.sum_matrix, scale, levels)
+        mask = data.target_mask(windows)
+        metrics[split] = score_forecast(truth, predictions, data.sum_matrix, scale, levels,
+                                        observed_mask=mask)
+        if data.build_id is not None:
+            metrics[split]["build_id"] = data.build_id
         _save_prediction_archive(output_dir / filename, predictions, truth, windows,
-                                 data, scale, levels, run_id, split)
+                                 data, scale, levels, run_id, split, mask)
         del predictions, truth
     _json_dump(metrics, output_dir / "metrics.json")
     _json_dump(

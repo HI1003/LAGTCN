@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -10,6 +11,7 @@ import torch
 from torch.utils.data import Dataset
 
 from .graphs import checked_hierarchy
+from .provenance import read_provenance
 from .settings import FINAL, SETTINGS, dataset_paths
 
 RAW_CSV_BY_DATASET = {name: spec.csv_name for name, spec in SETTINGS.items()}
@@ -60,7 +62,7 @@ class WindowDataset(Dataset):
 class HierarchicalLoadDataset:
     """Load one preprocessed GEFCom hierarchy.
 
-    Required files are ``node_values.npy``, ``normalization_params.npy``,
+    Current builds include a provenance manifest, ``node_values.npy``, JSON normalization,
     ``hierarchy.csv``, ``sum_matrix.csv``, ``hierarchy_info.json``, an adjacency file,
     and the dataset's timestamped CSV.
     """
@@ -72,6 +74,7 @@ class HierarchicalLoadDataset:
         value_file: str = "node_values.npy",
         adjacency_file: str = "adj_hierarchy.npy",
         raw_csv_file: str | None = None,
+        trust_legacy_params: bool = False,
     ) -> None:
         structure, self.dataset_dir = dataset_paths(Path(dataset_dir))
         if not self.dataset_dir.is_dir():
@@ -109,20 +112,35 @@ class HierarchicalLoadDataset:
         if adjacency_file in expected and not np.array_equal(self.adjacency, expected[adjacency_file]):
             raise ValueError(f"{adjacency_file} disagrees with hierarchy.csv")
 
-        params = np.load(
-            self.dataset_dir / "normalization_params.npy", allow_pickle=True
-        ).item()
-        if not isinstance(params, dict):
-            raise ValueError("normalization_params.npy must contain a dictionary")
-        self.norm_params = params
-        self._configure_normalization(params)
-
         dataset_name = structure.name
         csv_name = raw_csv_file or RAW_CSV_BY_DATASET.get(dataset_name)
         if not csv_name:
             raise ValueError(
                 f"unknown dataset {dataset_name!r}; pass raw_csv_file explicitly"
             )
+        self.build_id, self.observed_mask = read_provenance(
+            structure, self.dataset_dir, csv_name, value_file, adjacency_file
+        )
+        if self.observed_mask is not None and (
+            self.observed_mask.dtype != np.bool_
+            or self.observed_mask.shape != (self.time_length, self.num_nodes)
+        ):
+            raise ValueError("invalid observed_mask.npy shape or type")
+
+        params_file = self.dataset_dir / "normalization_params.json"
+        if params_file.is_file():
+            params = json.loads(params_file.read_text(encoding="utf-8"))
+        elif self.build_id is None and trust_legacy_params:
+            # Pickle can execute code. Only accept the caller's own trusted legacy builds.
+            params = np.load(self.dataset_dir / "normalization_params.npy", allow_pickle=True).item()
+        else:
+            raise ValueError("rebuild with JSON parameters or opt in to trusted legacy parameters")
+        if not isinstance(params, dict):
+            raise ValueError("normalization parameters must be a dictionary")
+        if "audit_version" in params and (params["audit_version"] != 1 or self.build_id is None):
+            raise ValueError("missing or incompatible audit files")
+        self.norm_params = params
+        self._configure_normalization(params)
         frame = pd.read_csv(self.dataset_dir / csv_name)
         if len(frame) != self.time_length:
             raise ValueError("timestamp CSV length does not match node_values.npy")
@@ -146,17 +164,23 @@ class HierarchicalLoadDataset:
             raise ValueError("expected finite nonnegative raw loads")
         reconstructed = self.raw_values[:, self.bottom_start_idx:] @ self.sum_matrix.T
         if not np.allclose(self.raw_values, reconstructed, rtol=1e-8, atol=1e-6):
-            raise ValueError("raw observations disagree with sum_matrix")
+            raise ValueError("original-scale loads disagree with sum_matrix")
         if not np.allclose(self.to_original_scale(self.values[:, :, 0].astype(np.float64)),
                            self.raw_values, rtol=1e-5, atol=1e-5):
-            raise ValueError("normalized inputs disagree with raw observations")
+            raise ValueError("normalized inputs disagree with original-scale loads")
+
+    @staticmethod
+    def _targets(values, windows):
+        series = np.lib.stride_tricks.sliding_window_view(values, windows.output_length, axis=0)
+        return series[np.asarray(windows.starts) + windows.input_length]
 
     def original_targets(self, windows: WindowDataset) -> np.ndarray:
-        """Select unrounded observations for scoring in [origin, node, lead] order."""
-        series = np.lib.stride_tricks.sliding_window_view(
-            self.raw_values, windows.output_length, axis=0
-        )
-        return series[np.asarray(windows.starts) + windows.input_length]
+        """Select original-scale targets, including repairs, in [origin, node, lead] order."""
+        return self._targets(self.raw_values, windows)
+
+    def target_mask(self, windows: WindowDataset) -> np.ndarray | None:
+        """Select observed flags on the same windows, if available."""
+        return None if self.observed_mask is None else self._targets(self.observed_mask, windows)
 
     def _configure_normalization(self, params: dict) -> None:
         method = params.get("norm_method") or params.get("method")

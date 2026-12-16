@@ -453,7 +453,13 @@ def _load_prediction_archive(path: Path, split: str, matrix: np.ndarray) -> dict
     if any((np.diff(times, axis=axis) != np.timedelta64(1, "h")).any() for axis in (0, 1)):
         raise ValueError("non-hourly target timestamps")
     if "true_values" in data and data["true_values"].shape != values.shape:
-        raise ValueError("archive observations do not match prediction shape")
+        raise ValueError("archive targets do not match prediction shape")
+    if ("observed_mask" in data) != ("build_id" in data):
+        raise ValueError("incomplete data provenance in prediction archive")
+    if "observed_mask" in data:
+        mask = data["observed_mask"]
+        if mask.dtype != np.bool_ or mask.shape != values.shape:
+            raise ValueError("observed_mask must be boolean and match the predictions")
     data["target_timestamps"] = times
     return data
 
@@ -466,7 +472,7 @@ def validation_weights(base: dict, validation: dict) -> np.ndarray:
                 raise ValueError(f"MinT-SHR requires {field} in the {split} archive")
         if archive["split"].item() != split or not str(archive["run_id"].item()).strip():
             raise ValueError(f"invalid split or run_id in the {split} archive")
-    for field in ("run_id", "data_version_id", "node_names", "sum_matrix",
+    for field in ("run_id", "data_version_id", "build_id", "node_names", "sum_matrix",
                   "level_ids", "seasonal_scale"):
         if not np.array_equal(base.get(field), validation.get(field)):
             raise ValueError(f"different {field} in validation and test archives")
@@ -533,13 +539,14 @@ def main(argv: list[str] | None = None) -> None:
         diagnostics["estimator"] = "LedoitWolf"
         diagnostics["validation_archive"] = str(args.validation_archive)
     diagnostics["base_archive"] = str(args.base_archive)
-    for field in ("run_id", "data_version_id"):
+    for field in ("run_id", "data_version_id", "build_id"):
         if field in base_archive:
             diagnostics[field] = base_archive[field].item()
     if {"true_values", "seasonal_scale", "level_ids"} <= base_archive.keys():
         diagnostics["metrics"] = score_forecast(
             base_archive["true_values"], reconciled, sum_matrix,
             base_archive["seasonal_scale"], base_archive["level_ids"],
+            observed_mask=base_archive.get("observed_mask"),
         )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     base_archive["predictions"] = reconciled

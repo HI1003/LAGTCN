@@ -59,12 +59,12 @@ def seasonal_scale(train_values: np.ndarray) -> np.ndarray:
     return scale
 
 
-def score_forecast(truth, predictions, matrix, scale, level_ids):
+def score_forecast(truth, predictions, matrix, scale, level_ids, *, observed_mask=None):
     """Overall and per-level scores, plus the all-node profile by lead."""
     levels = np.asarray(level_ids)
     if levels.shape != (truth.shape[1],):
         raise ValueError("level IDs must match node count")
-    return {
+    result = {
         **forecast_metrics(truth, predictions, scale=scale),
         **coherence_metrics(predictions, matrix),
         "by_level": {
@@ -78,6 +78,18 @@ def score_forecast(truth, predictions, matrix, scale, level_ids):
             for h in range(truth.shape[-1])
         },
     }
+    if observed_mask is not None:
+        if observed_mask.dtype != np.bool_ or observed_mask.shape != truth.shape:
+            raise ValueError("expected a boolean mask matching the forecast targets")
+        # Describe the target mix without changing the original scoring protocol.
+        flagged = ~observed_mask
+        result["target_coverage"] = {
+            "total_cells": int(flagged.size),
+            "flagged_cells": int(flagged.sum()),
+            "total_origins": len(flagged),
+            "flagged_origins": int(flagged.any(axis=(1, 2)).sum()),
+        }
+    return result
 
 
 def coherence_metrics(

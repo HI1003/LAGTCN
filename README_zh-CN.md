@@ -10,13 +10,14 @@ LAGTCN 的图源对照和三种调和方法。
 ## 运行示例
 
 在仓库根目录使用 Python 3.10。CUDA 12.1 环境可把安装命令中的
-`requirements.txt` 换成 `requirements-cuda121.txt`。前向示例和测试使用合成数据。
+`requirements.txt` 换成 `requirements-cuda121.txt`。前向示例和测试使用合成数据。Excel 依赖用于压缩包读取测试。
 
 ```bash
 conda create -n lagtcn python=3.10 -y
 conda activate lagtcn
 python -m pip install -r requirements.txt
 python -m examples.forward_pass
+python -m pip install openpyxl==3.1.5 xlrd==2.0.1 xlwt==1.3.0
 python -m unittest discover -s tests -v
 ```
 
@@ -66,7 +67,7 @@ python -m lagtcn.train --dataset GEFCom2017FinalMatch_4level --graph-mode H --se
 ```
 
 - **输入。** 按时间先后划分 80% 训练、10% 验证、10% 测试。全部 24 个目标小时必须位于同一区间，
-  输入窗口可以包含前一区间已经观测的负荷。在训练段上对所有节点的 log(1 + 负荷) 计算全局均值和标准差。
+  输入窗口可以包含前一区间的历史负荷。在训练段上对所有节点的 log(1 + 负荷) 计算全局均值和标准差。
   分块分支对每个节点计算窗口内总体标准差。当它大于 1e-5 时，在输入上加上该窗口的标准化值。
   整窗投影、图输入和末值残差基准仍使用原标准化序列。
 - **模型与训练。** 分块长度 24，步长 12，两个更新块，两跳传播，dropout 0.1，物理批大小 128。
@@ -106,9 +107,14 @@ BU 将底层负预测截为零。TD-FP 把非负总量直接按底层非负预�
 
 ## 查看指标
 
-[评估程序](lagtcn/metrics.py)使用原始负荷 CSV。整体 WAPE 先分别汇总所有预测起点、时距和节点的
-绝对误差与绝对观测值，再相除。`wape` 为比例，`wape_pct` 为百分数。sMASE 先用各节点训练段
+[评估程序](lagtcn/metrics.py)使用处理后、保留原量纲的负荷 CSV。整体 WAPE 先分别汇总所有预测起点、时距和节点的
+绝对误差与目标值的绝对值，再相除。`wape` 为比例，`wape_pct` 为百分数。sMASE 先用各节点训练段
 滞后 24 小时的季节朴素预测 MAE 缩放该节点的 MAE，再对节点等权平均。
-JSON 还给出分时距和分层结果，层级 0 为根节点。调和权重只用验证数据估计，测试真值用于评分。
+JSON 还给出分时距和分层结果，层级 0 为根节点。调和权重只用验证数据估计。
+
+评分保留处理后序列中的全部目标。GEFCom2012 在 2008 年 6 月 30 日的补值影响了
+3,937 个测试起点中的 41 个。终赛有 1 个补值小时落在验证段，测试段没有补值。
+新版数据会在评分结果的 `target_coverage` 中列出受影响的起点数和目标数量。
+[补值记录与来源说明](data_preparation/README.md#repair-records-and-scores)列出了统计口径。
 
 [引用信息](CITATION.cff) · [MIT 许可证](LICENSE)

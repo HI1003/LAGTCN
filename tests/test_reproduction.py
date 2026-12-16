@@ -4,6 +4,7 @@ import json
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -20,6 +21,7 @@ from data_preparation.prepare import (
 from lagtcn import LAGTCN, graphs, reconciliation as rec, train
 from lagtcn.data import HierarchicalLoadDataset
 from lagtcn.metrics import forecast_metrics, seasonal_scale
+from lagtcn.provenance import write_provenance
 from lagtcn.settings import FINAL, LOAD_2012, QUALIFYING, SETTINGS
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -41,7 +43,7 @@ def fixture(folder):
     )
     values, params = normalize_train_only(raw)
     np.save(folder / "node_values.npy", values)
-    np.save(folder / "normalization_params.npy", params)
+    (folder / "normalization_params.json").write_text(json.dumps(params))
 
 
 class ReproductionTests(unittest.TestCase):
@@ -127,6 +129,19 @@ class ReproductionTests(unittest.TestCase):
                 self.assertEqual(graphs.write_structural_graphs(directory)[0].parent, prepared)
             with self.assertRaises(FileExistsError):
                 prepare_dataset(LOAD_2012, output=prepared)
+
+    def test_legacy_params_require_explicit_trust(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / LOAD_2012
+            fixture(folder)
+            params = folder / "normalization_params.json"
+            np.save(folder / "normalization_params.npy", json.loads(params.read_text()))
+            params.unlink()
+            with self.assertRaisesRegex(ValueError, "trusted legacy"):
+                HierarchicalLoadDataset(folder)
+            ds = HierarchicalLoadDataset(folder, trust_legacy_params=True)
+            self.assertIsNone(ds.observed_mask)
+            self.assertIsNone(ds.build_id)
 
     def test_qualifying_inputs(self):
         index = pd.date_range("2005-01-01", periods=3, freq="h")
@@ -237,6 +252,11 @@ class ReproductionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp) / LOAD_2012
             fixture(folder)
+            matrix = np.loadtxt(folder / "sum_matrix.csv", delimiter=",")
+            write_provenance(folder, replace(SETTINGS[LOAD_2012], hours=300), {}, "synthetic",
+                             [{"position": 270, "node_index": 1}], matrix)
+            mask = HierarchicalLoadDataset(folder).observed_mask
+            np.testing.assert_array_equal(mask[270], [False, True, False])
             out = folder / "run"
             args = ["train", "--device", "cpu", "--epochs", "1", "--batch-size", "4",
                     "--data-root", tmp, "--output-dir", str(out), "--gradient-accumulation-steps", "3"]
@@ -244,6 +264,9 @@ class ReproductionTests(unittest.TestCase):
                 train.main()
             config = json.loads((out / "config.json").read_text())
             self.assertEqual(config["max_grad_norm"], 5.0)
+            scores = json.loads((out / "metrics.json").read_text())
+            for split in ("validation", "test"):
+                self.assertEqual(scores[split]["build_id"], config["build_id"])
             base, val = out / "base_predictions.npz", out / "validation_predictions.npz"
             common = ["--base-archive", str(base), "--sum-matrix", str(folder / "sum_matrix.csv")]
             for method in rec.METHODS:
@@ -251,16 +274,20 @@ class ReproductionTests(unittest.TestCase):
                 flags = ["--validation-archive", str(val)] if method == "mint_shrink" else []
                 rec.main([*common, "--method", method, "--output", str(result), *flags])
                 with np.load(result) as archive:
+                    self.assertEqual(archive["build_id"].item(), config["build_id"])
+                    self.assertEqual((~archive["observed_mask"]).sum(), 2)
                     pred = archive["predictions"]
                     self.assertGreaterEqual(pred.min(), 0.)
                     np.testing.assert_allclose(pred[:, 0], pred[:, 1:].sum(axis=1))
                 stats = json.loads(result.with_suffix(".json").read_text())
                 self.assertEqual(len(stats["metrics"]["by_lead"]), 24)
+                self.assertEqual(stats["metrics"]["target_coverage"]["flagged_cells"], 2)
                 self.assertEqual(stats["n_failures"], 0)
             with np.load(val) as data:
                 original = dict(data)
             bad = out / "wrong.npz"
             for field, value in [("node_names", ["T", "B", "A"]), ("run_id", "other"),
+                                 ("build_id", "other"), ("observed_mask", np.zeros(2)),
                                  ("target_timestamps", original["target_timestamps"] + np.timedelta64(30, "h")),
                                  ("split", "test")]:
                 np.savez(bad, **{**original, field: value})
